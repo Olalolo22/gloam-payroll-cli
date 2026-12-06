@@ -1,6 +1,6 @@
 # gloam-payroll-cli
 
-Headless private CSV payroll runner and `gloamroll1:` payroll-total proof CLI built on [`@gloamtrade/sdk`](https://www.npmjs.com/package/@gloamtrade/sdk) (`0.9.x`).
+Headless private CSV payroll runner and `gloamroll1:` payroll-total proof CLI built on [`@gloamtrade/sdk`](https://www.npmjs.com/package/@gloamtrade/sdk) (`0.12.x`).
 
 Linked from the [Gloam Private Payroll docs](https://www.gloam.trade/docs/payroll#headless) as a community tool for running payroll from a server, terminal, or CI job without a browser.
 
@@ -11,13 +11,14 @@ Linked from the [Gloam Private Payroll docs](https://www.gloam.trade/docs/payrol
 ## Features
 
 - **EVM Private Payroll** (Robinhood Chain, Tempo, Base, Ethereum, Elysium, BNB Chain + testnets):
-  - Same CSV list format as the Gloam web app: `gloamr1.` Gloam addresses, Gloam `@names` (resolved on-chain via `GloamNames`), or blank address for compact `https://gloam.trade/c#...` short claim links. Public `0x` addresses are refused on purpose.
+  - Same CSV list format as the Gloam web app: Gloam addresses (classic `gloamr1.` or the newer post-quantum `gloamr2.`), Gloam `@names` (resolved on-chain via `GloamNames`), or blank address for compact `https://gloam.trade/c#...` short claim links. Public `0x` addresses are refused on purpose.
   - Sends through the Gloam relay by default (`relayIntent` + `relayMemo`), or directly from your wallet (`--direct`).
   - **Crash-safe `resume`**: Persists note openings before broadcast (`0600`). Reconciles shield deposits and in-flight rows on-chain, and re-proves any retried `unconfirmed` row with its **exact same** `(payment, change)` outputs so a late mempool confirmation can never double-pay or strand change.
   - **`gloamroll1:` total proofs**: Generates `/verify`-compatible multi-part Groth16 proofs (`payrollParts` even splits over 32-slot circuits so a 33-person run proves `17 + 16`, never `32 + 1`), scoped to a named verifier with an expiry.
 - **Solana Private Payroll** (`--network solana` / `solana-devnet` via `@gloamtrade/sdk/solana` and Helius Privacy Rings):
   - Opens the same derived Gloam private account as the web app from `GLOAM_SOLANA_KEY` (base58, JSON array, or Solana CLI keypair path).
   - Pre-checks every recipient's Privacy Rings registration before moving funds, tops up shortfall from your main wallet (unless `--no-add`), paces sends for Gloam's Solana relay, and reconciles in-flight signatures on `resume`.
+  - If Solana is busy and drops a payment, the SDK quietly sends it once more. The run ledger records which payments needed that, what each one cost in fees, and keeps a copy of any payment still waiting so `resume` can keep nudging it through instead of guessing.
   - *Privacy note (same as official Gloam):* Solana Privacy Rings hides the asset and amount of each private payment; both private accounts are public, adding money shows the main wallet, proofs use Helius's prover, and `gloamroll1:` total proofs are EVM-only.
 - **CI & script ready**: Strict flag parsing, `--json` output on `plan` / `status` / `prove` / `verify-token` / `networks`, safe `status` inspection without printing secrets, and spreadsheet formula-injection neutralization on exported payout CSVs.
 
@@ -98,7 +99,7 @@ Run `pnpm cli networks` (or `--json`) for live addresses and limits straight fro
 | Ethereum | `ethereum-mainnet` | `ShieldPoolPayments`, memo board live, `gloamroll1:` proofs |
 | Elysium | `elysium-mainnet` | `ShieldPoolPayments`, memo board live, `gloamroll1:` proofs |
 | BNB Chain | `bnb-mainnet` | `ShieldPoolPayments`, memo board live; pass an archive `--rpc` / `GLOAM_RPC` (public BNB RPCs prune logs) |
-| Solana | `solana` / `solana-mainnet` | Helius Privacy Rings via `@gloamtrade/sdk/solana` (no `gloamroll1:` proofs) |
+| Solana | `solana` / `solana-mainnet` | Helius Privacy Rings via `@gloamtrade/sdk/solana` (`SOL`, `USDC`, `USDT`, `ZEC`; no `gloamroll1:` proofs) |
 | Testnets | `robinhood`, `tempo`, `base`, `ethereum`, `solana-devnet` | For testing before mainnet runs |
 
 ---
@@ -116,8 +117,8 @@ Yomi Ade,@yomi,980,Design retainer
 Tunde Bello,,850,Contractor invoice
 ```
 
-- **`gloamr1.…`**: Payment note is sealed via P-256 ECDH (`gloam2t.`) and posted to `GloamPayMemo` so it lands automatically in the recipient's Gloam app.
-- **`@name`**: Resolved on-chain via `GloamNames` (`0x62c435CE6886fa91e3b0e91500c6dC9219723457` on Robinhood Chain mainnet) to the holder's `gloamr1.` address, with Gloam's reserved/impersonation name blocklist applied.
+- **`gloamr1.…` or `gloamr2.…`**: The payment is locked so only that person can open it, then posted to Gloam's memo board so it shows up in their Gloam app on its own. `gloamr2.` is Gloam's post-quantum address: the payment is locked twice (ML-KEM-768 and P-256), so it stays private even if P-256 is broken one day. Both kinds can sit in the same CSV.
+- **`@name`**: Resolved on-chain via `GloamNames` (`0x62c435CE6886fa91e3b0e91500c6dC9219723457` on Robinhood Chain mainnet) to the holder's `gloamr1.` address, with Gloam's reserved/impersonation name blocklist applied. (Gloam is adding post-quantum keys to names too; once that goes live, names will resolve to `gloamr2.`.)
 - **Blank**: Generates a compact `https://gloam.trade/c#...` short claim link in `runs/<id>.payouts.csv`.
 - **Public `0x…` address**: Refused on purpose so amounts are never exposed on-chain.
 
@@ -142,9 +143,9 @@ Each recipient must be a registered Gloam private account on Solana Privacy Ring
 | `resume <run.json>` | Reconcile in-flight rows against chain state, finish unpaid rows, retry unposted memos |
 | `status <run.json>` | Inspect run progress and row states without exposing secrets (`--json`) |
 | `prove <run.json> --for <who>` | Generate a `gloamroll1:` payroll total proof (`--days`, `--out`, `--allow-partial`, `--json`) |
-| `verify-token <token\|file>` | Offline-check a `gloamroll1:` bundle (`--snark` for Groth16 pairing check, `--json`) |
+| `verify-token <token\|file>` | Offline-check a `gloamroll1:` bundle (`--snark` for Groth16 pairing check, `--json`). A pass shows the payments were made, not that they are settled: each payee still has to secure theirs |
 | `networks` | List live EVM and Solana networks, vaults, assets, and caps (`--json`) |
-| `new-receive-key` | Generate a test `gloamr1.` receive tag and private JWK |
+| `new-receive-key` | Generate a test receive key: post-quantum `gloamr2.` by default, classic `gloamr1.` with `--classic`. Keep `privateJwk` and `mlkemSeed` secret |
 
 Environment variables:
 

@@ -1,5 +1,6 @@
 minimumReleaseAgeExclude:
-  - '@gloamtrade/sdk@0.9.0'
+  - '@gloamtrade/sdk@0.12.0'
+  - '@noble/post-quantum@0.7.1'
   - '@heliuslabs/spr@0.9.0-alpha'
 allowBuilds:
   esbuild: true

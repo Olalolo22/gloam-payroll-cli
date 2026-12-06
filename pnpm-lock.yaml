@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@gloamtrade/sdk':
-        specifier: ^0.9.0
-        version: 0.9.0(@heliuslabs/spr@0.9.0-alpha(@solana/kit@8.6.0(typescript@5.9.3))(typescript@5.9.3))(@solana/kit@8.6.0(typescript@5.9.3))(snarkjs@0.7.6)(typescript@5.9.3)
+        specifier: ^0.12.0
+        version: 0.12.0(@heliuslabs/spr@0.9.0-alpha(@solana/kit@8.6.0(typescript@5.9.3))(typescript@5.9.3))(@solana/kit@8.6.0(typescript@5.9.3))(snarkjs@0.7.6)(typescript@5.9.3)
       '@heliuslabs/spr':
         specifier: 0.9.0-alpha
         version: 0.9.0-alpha(@solana/kit@8.6.0(typescript@5.9.3))(typescript@5.9.3)
@@ -285,18 +285,24 @@ packages:
   '@ethersproject/wordlists@5.8.0':
     resolution: {integrity: sha512-2df9bbXicZws2Sb5S6ET493uJ0Z84Fjr3pC4tu/qlnZERibZCeUVuqdtt+7Tv9xxhUxHoIekIA7avrKUWHrezg==}
 
-  '@gloamtrade/sdk@0.9.0':
-    resolution: {integrity: sha512-gETIJZI4kLNGlNnfWvSm7ODQpC4xdv2zcmFmrzeF+Ec5lw4VSiH4gJCgURZfqrGtk7bNuG4HsMdBTq6hVhL1wA==}
+  '@gloamtrade/sdk@0.12.0':
+    resolution: {integrity: sha512-V0yVinm0vcUySn4/eu/MiSJJyTmQDqgBfAH9B6W499WqzHpu8q+6l75qmacZKzUKV/i4VY3aq6dD1E4vymQvSg==}
     peerDependencies:
       '@heliuslabs/spr': 0.9.0-alpha
       '@solana/kit': ^8.3.0
+      '@starkware-libs/starknet-privacy-sdk': 0.14.4-rc.2
       snarkjs: '*'
+      starknet: ^10.5.0
     peerDependenciesMeta:
       '@heliuslabs/spr':
         optional: true
       '@solana/kit':
         optional: true
+      '@starkware-libs/starknet-privacy-sdk':
+        optional: true
       snarkjs:
+        optional: true
+      starknet:
         optional: true
 
   '@heliuslabs/spr@0.9.0-alpha':
@@ -344,6 +350,10 @@ packages:
 
   '@noble/hashes@2.4.0':
     resolution: {integrity: sha512-X5XaVWZIBCT7HHZGm5I7ZQXDwLG+bGXuSrMQAW+7Zvl87h1kmc1ZB1VSRJcpUfoUrGQp4Fkoxm5kZ+Ms+aW+eA==}
+    engines: {node: '>= 20.19.0'}
+
+  '@noble/post-quantum@0.7.1':
+    resolution: {integrity: sha512-+P9981IiAnVh+rmcubozzVwrEy3XsN/tMhTnvsjV9VDaYpOnNCqWqKo2FLWxbu92YHfjGIlE5XnW175UK+ln+Q==}
     engines: {node: '>= 20.19.0'}
 
   '@peculiar/asn1-schema@2.11.1':
@@ -1474,8 +1484,9 @@ snapshots:
       '@ethersproject/properties': 5.8.0
       '@ethersproject/strings': 5.8.0
 
-  '@gloamtrade/sdk@0.9.0(@heliuslabs/spr@0.9.0-alpha(@solana/kit@8.6.0(typescript@5.9.3))(typescript@5.9.3))(@solana/kit@8.6.0(typescript@5.9.3))(snarkjs@0.7.6)(typescript@5.9.3)':
+  '@gloamtrade/sdk@0.12.0(@heliuslabs/spr@0.9.0-alpha(@solana/kit@8.6.0(typescript@5.9.3))(typescript@5.9.3))(@solana/kit@8.6.0(typescript@5.9.3))(snarkjs@0.7.6)(typescript@5.9.3)':
     dependencies:
+      '@noble/post-quantum': 0.7.1
       circomlibjs: 0.1.7
       viem: 2.58.1(typescript@5.9.3)
     optionalDependencies:
@@ -1540,6 +1551,12 @@ snapshots:
   '@noble/hashes@1.8.0': {}
 
   '@noble/hashes@2.4.0': {}
+
+  '@noble/post-quantum@0.7.1':
+    dependencies:
+      '@noble/ciphers': 2.4.0
+      '@noble/curves': 2.4.0
+      '@noble/hashes': 2.4.0
 
   '@peculiar/asn1-schema@2.11.1':
     dependencies:

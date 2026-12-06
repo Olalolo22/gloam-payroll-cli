@@ -83,6 +83,7 @@ export interface SolanaPayrollPlanSummary {
   assetId: string;
   assetSymbol: string;
   assetDecimals: number;
+  assetNote?: string;
   validRows: ParsedSolanaPayrollRow[];
   issues: CsvRowIssue[];
   fatalError: string | null;
@@ -110,6 +111,7 @@ export function planSolanaPayroll(args: {
     assetId: asset.id,
     assetSymbol: asset.symbol,
     assetDecimals: asset.decimals,
+    ...(asset.note ? { assetNote: asset.note } : {}),
     validRows: parsed.rows,
     issues: parsed.issues,
     fatalError: parsed.fatalError,
@@ -170,6 +172,8 @@ export function buildSolanaPayoutExport(state: SolanaPayrollRunState): string {
 export type SolanaTxChecker = (input: {
   signature: string;
   blockhash?: string;
+  /** Signed transaction to rebroadcast while waiting (SDK >= 0.10.1), when the ledger has it. */
+  signedTx?: string;
 }) => Promise<SolanaTxState>;
 
 /**
@@ -188,9 +192,14 @@ export async function reconcileSolanaUnconfirmedRow(
     return "ambiguous_no_signature";
   }
 
-  const st = await checkTx({ signature: row.signature, blockhash: row.blockhash });
+  const st = await checkTx({
+    signature: row.signature,
+    blockhash: row.blockhash,
+    ...(row.signedTx ? { signedTx: row.signedTx } : {}),
+  });
   if (st.state === "landed") {
     row.status = "paid";
+    row.signedTx = undefined;
     row.slot = st.slot.toString();
     row.explorer = solanaExplorerTx(st.signature, network);
     row.error = undefined;
@@ -200,6 +209,8 @@ export async function reconcileSolanaUnconfirmedRow(
     row.status = "queued";
     row.signature = undefined;
     row.blockhash = undefined;
+    row.signedTx = undefined;
+    row.resent = undefined;
     row.error = undefined;
     return "retry_safe";
   }
@@ -328,6 +339,36 @@ export async function executeSolanaPayrollRun(
       throw new Error(`Unpayable Solana recipient(s):\n  ${badRecipients.join("\n  ")}`);
     }
 
+    // A funding add from an earlier attempt that was still pending: settle it before deciding
+    // whether to top up again, so a slow add is never followed by a second one.
+    if (state.fundingPending && state.fundingSignature) {
+      log(`Checking earlier funding deposit ${state.fundingSignature}...`);
+      const fst = await sdk.waitForSolanaTx(
+        {
+          signature: state.fundingSignature,
+          ...(state.fundingBlockhash ? { blockhash: state.fundingBlockhash } : {}),
+          ...(state.fundingSignedTx ? { signedTx: state.fundingSignedTx } : {}),
+          timeoutMs: 30_000,
+        },
+        solanaOpts
+      );
+      if (fst.state === "pending") {
+        state.status = "paused";
+        saveRunState(stateFilePath, state);
+        throw new Error(
+          `Funding deposit ${state.fundingSignature} is still pending on Solana. Wait a moment and run "resume".`
+        );
+      }
+      log(
+        fst.state === "landed"
+          ? `  Funding deposit landed.`
+          : `  Funding deposit did not land (${fst.state}); nothing moved, the balance is checked again.`
+      );
+      state.fundingPending = false;
+      state.fundingSignedTx = undefined;
+      saveRunState(stateFilePath, state);
+    }
+
     // Check private balance and optionally top up from the main wallet.
     const unpaidTotal = unpaidRows.reduce((sum, r) => sum + BigInt(r.amountUnits), 0n);
     const balances = await sdk.solanaBalances(account);
@@ -349,6 +390,10 @@ export async function executeSolanaPayrollRun(
         amount: shortfall,
       });
       state.fundingSignature = added.signature;
+      state.fundingBlockhash = added.blockhash;
+      state.fundingSignedTx = added.signedTx ?? undefined;
+      state.fundingPending = added.state === "pending";
+      if (!state.fundingPending) state.fundingSignedTx = undefined;
       saveRunState(stateFilePath, state);
       if (added.state === "pending") {
         state.status = "paused";
@@ -371,6 +416,10 @@ export async function executeSolanaPayrollRun(
       row.attempts += 1;
       row.status = "unconfirmed";
       row.error = undefined;
+      row.signedTx = undefined;
+      row.resent = undefined;
+      row.feeLamports = undefined;
+      row.feePaidBy = undefined;
       row.sentAt = Date.now();
       saveRunState(stateFilePath, state);
 
@@ -396,6 +445,7 @@ export async function executeSolanaPayrollRun(
           }
           const msg = sdk.solanaErrorMessage(err);
           row.error = msg;
+          row.signedTx = undefined;
           if (err instanceof sdk.SolanaRelayError && err.maybeSent) {
             row.blockhash = err.pending?.blockhash;
             row.signature = err.pending?.signature;
@@ -415,12 +465,20 @@ export async function executeSolanaPayrollRun(
       row.signature = result.signature;
       row.blockhash = result.blockhash;
       row.explorer = result.explorer;
+      row.resent = result.resent || undefined;
+      if (result.fee) {
+        row.feeLamports = result.fee.totalLamports.toString();
+        row.feePaidBy = result.fee.paidBy;
+      }
       if (result.state === "landed") {
         row.status = "paid";
+        row.signedTx = undefined;
         row.slot = result.slot?.toString();
         saveRunState(stateFilePath, state);
-        log(`  Landed: ${result.explorer}`);
+        log(`  Landed${result.resent ? " (re-sent once after Solana dropped the first try)" : ""}: ${result.explorer}`);
       } else {
+        // Keep the signed transaction so "resume" can keep rebroadcasting it while it waits.
+        row.signedTx = result.signedTx ?? undefined;
         row.status = "unconfirmed";
         row.error = "Still pending on Solana after wait window; run resume to settle.";
         state.status = "paused";

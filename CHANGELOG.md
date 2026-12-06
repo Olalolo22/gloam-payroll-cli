@@ -2,6 +2,29 @@
 
 All notable changes to `gloam-payroll-cli` are documented here.
 
+## 0.3.0 (6 December 2026)
+
+### Upgraded `@gloamtrade/sdk` to `^0.12.0` (from `0.9.0`)
+The old `^0.9.0` range could never pick up 0.10 or later, so the CLI was stuck three releases behind.
+
+### Post-quantum Gloam addresses (`gloamr2.`)
+- **Pay `gloamr2.` addresses.** New Gloam receive keys are post-quantum by default since SDK 0.12.0, and an older SDK refuses to pay them. CSVs can now mix classic `gloamr1.` and post-quantum `gloamr2.` addresses; payments to `gloamr2.` are sealed with ML-KEM-768 + P-256, and the larger ticket (up to ~3.2 KB) still fits the GloamPayMemo board and the relay's memo cap.
+- **`plan` counts post-quantum payees** (`postQuantumCount` in `--json`), and a mistyped `gloamr2.` address gets the same "incomplete or mistyped" message as a `gloamr1.` one.
+- **`new-receive-key`** now makes a `gloamr2.` key (with its secret `mlkemSeed`) by default; `--classic` makes a `gloamr1.` key.
+- `@name` payees still resolve to `gloamr1.`: Gloam's post-quantum names registry (GloamNamesPQ) is not deployed yet.
+
+### Solana reliability (SDK 0.10.1)
+- Sends now rebroadcast while waiting and are re-sent once if Solana drops them. The ledger records `resent`, the fee (`feeLamports`, `feePaidBy`) and, for a payment still pending, its signed transaction, so `resume` keeps rebroadcasting the same transaction while it checks it. `status --json` shows `resent` and `feeLamports`.
+- **No double top-up:** a funding add that was still pending is checked on `resume` before the balance is topped up again.
+
+### Asset notices and ZEC on Solana (from #2)
+- ZEC (Zcash bridged to Solana by NEAR's Omni Bridge, 8 decimals) is listed on Solana mainnet, from SDK 0.9.1.
+- `plan` and `networks` show an asset's notice (`asset.note`), such as what stays public when bridging or adding ZEC, in text and `--json` output.
+
+### Proof wording and security
+- `verify-token` says a passing payroll total check is not settlement (`final: false` and `finality` in `--json`), matching Gloam's 4 December 2026 change.
+- Picks up SDK 0.11.1's fix that strips invisible Unicode format characters from payment notes.
+
 ## 0.2.0 (23 November 2026)
 
 ### Safety & Crash-Recovery Fixes

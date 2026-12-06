@@ -22,6 +22,7 @@ import {
   decodePayrollProofToken,
   extractPaidProofInputs,
   generatePayrollProofBundle,
+  PAYROLL_PROOF_FINALITY,
   verifyPayrollProofBundleOffline,
 } from "./proof.js";
 import {
@@ -79,6 +80,7 @@ export interface ParsedCliArgs {
     offline: boolean;
     "allow-partial": boolean;
     "no-add": boolean;
+    classic: boolean;
     help: boolean;
     version: boolean;
   };
@@ -113,6 +115,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       offline: { type: "boolean", default: false },
       "allow-partial": { type: "boolean", default: false },
       "no-add": { type: "boolean", default: false },
+      classic: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
       version: { type: "boolean", short: "v", default: false },
     },
@@ -148,6 +151,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       offline: Boolean(values.offline),
       "allow-partial": Boolean(values["allow-partial"]),
       "no-add": Boolean(values["no-add"]),
+      classic: Boolean(values.classic),
       help: Boolean(values.help),
       version: Boolean(values.version),
     },
@@ -158,14 +162,14 @@ function printHelp(): void {
   console.log(`gloam-payroll v${CLI_VERSION} — Headless private CSV payroll & gloamroll1 proof CLI on @gloamtrade/sdk
 
 Commands:
-  plan <csv> [options]          Validate CSV (gloamr1., @name, claim link, or Solana), check limits, and print plan
+  plan <csv> [options]          Validate CSV (gloamr1./gloamr2., @name, claim link, or Solana), check limits, and print plan
   run <csv> [options]           Execute private payroll on EVM or Solana and write crash-safe ledger + payout CSV
   resume <run.json> [options]   Reconcile in-flight rows against the chain and finish remaining payments
   status <run.json> [--json]    Inspect run progress safely (prints no private keys or note secrets)
   prove <run.json> --for <who>  Generate a gloamroll1:... payroll total proof for https://www.gloam.trade/verify (EVM)
   verify-token <token|file>     Decode and offline-verify a gloamroll1:... proof (pass --snark for Groth16)
   networks [--json]             List all supported EVM networks, Solana, vaults, assets, and limits
-  new-receive-key               Generate a fresh gloamr1. receive tag + private JWK for testing
+  new-receive-key [--classic]   Generate a test receive key: post-quantum gloamr2. by default, gloamr1. with --classic
 
 Options:
   -n, --network <key>           Default: GLOAM_NETWORK or "robinhood" (testnet).
@@ -182,6 +186,7 @@ Options:
   -o, --out <file>              Path for payout CSV export (or proof output for "prove")
   --days <n>                    Proof validity window in days for "prove" (default: 30)
   --snark                       Verify Groth16 pairing proofs in "verify-token"
+  --classic                     "new-receive-key": make a classic gloamr1. key instead of post-quantum gloamr2.
   --json                        Emit machine-readable JSON output (plan, status, prove, verify-token, networks)
   --rpc <url>                   Override EVM RPC URL (or set GLOAM_RPC; archive RPC required on bnb-mainnet)
   --relay <url>                 Override EVM relay URL (or set GLOAM_RELAY_URL)
@@ -234,6 +239,7 @@ async function cmdNetworks(values: ParsedCliArgs["values"]): Promise<void> {
       symbol: a.symbol,
       decimals: a.decimals,
       mint: a.mint ?? "native",
+      ...(a.note ? { note: a.note } : {}),
     })),
     privacyNote: SOLANA_PRIVACY_NOTE,
   }));
@@ -294,6 +300,7 @@ async function cmdPlan(positional: string[], values: ParsedCliArgs["values"]): P
             networkLabel: plan.networkLabel,
             assetSymbol: plan.assetSymbol,
             assetDecimals: plan.assetDecimals,
+            ...(plan.assetNote ? { assetNote: plan.assetNote } : {}),
             validCount: plan.validRows.length,
             totalUnits: plan.totalUnits.toString(),
             totalFormatted: plan.totalFormatted,
@@ -314,6 +321,9 @@ async function cmdPlan(positional: string[], values: ParsedCliArgs["values"]): P
       console.log(`Payees:      ${plan.validRows.length} valid Solana private address(es)`);
       console.log(`Run total:   ${plan.totalFormatted} ${plan.assetSymbol}`);
       console.log(`Privacy:     ${plan.privacyNote}`);
+      if (plan.assetNote) {
+        console.log(`Asset note:  ${plan.assetNote}`);
+      }
       const warnings = plan.validRows.filter((r) => r.warning);
       if (warnings.length > 0) {
         console.log("\nNotes:");
@@ -364,6 +374,7 @@ async function cmdPlan(positional: string[], values: ParsedCliArgs["values"]): P
           hasMemoBoard: plan.hasMemoBoard,
           validCount: plan.validRows.length,
           gloamCount: plan.gloamCount,
+          postQuantumCount: plan.postQuantumCount,
           nameCount: plan.nameCount,
           linkCount: plan.linkCount,
           unresolvedNameCount: plan.unresolvedNameCount,
@@ -387,10 +398,13 @@ async function cmdPlan(positional: string[], values: ParsedCliArgs["values"]): P
     console.log(`Vault pool:  ${plan.pool}`);
     console.log(`Asset:       ${plan.assetSymbol} (${plan.assetAddress}, ${plan.assetDecimals} decimals)`);
     console.log(
-      `Memo board:  ${plan.hasMemoBoard ? "live (gloamr1. payees auto-notified)" : "none (share sealed gloam2t tickets manually)"}`
+      `Memo board:  ${plan.hasMemoBoard ? "live (Gloam-address payees auto-notified)" : "none (share sealed gloam2t tickets manually)"}`
     );
     const nameSuffix = plan.nameCount > 0 ? `, incl. ${plan.nameCount} @name` : "";
-    console.log(`Payees:      ${plan.validRows.length} valid (${plan.gloamCount} Gloam tag${nameSuffix}, ${plan.linkCount} claim link)`);
+    const pqSuffix = plan.postQuantumCount > 0 ? `, ${plan.postQuantumCount} post-quantum` : "";
+    console.log(
+      `Payees:      ${plan.validRows.length} valid (${plan.gloamCount} Gloam tag${nameSuffix}${pqSuffix}, ${plan.linkCount} claim link)`
+    );
     console.log(`Run total:   ${plan.totalFormatted} ${plan.assetSymbol}`);
     console.log(`Total proof: ${plan.proofParts.length} Groth16 part(s) [${plan.proofParts.join(" + ")}] (max 32 payments/part)`);
 
@@ -632,6 +646,8 @@ async function cmdStatus(positional: string[], values: ParsedCliArgs["values"]):
         amount: formatUnits(BigInt(r.amountUnits), state.assetDecimals),
         status: r.status,
         signature: r.signature ?? null,
+        resent: r.resent ?? false,
+        feeLamports: r.feeLamports ?? null,
         error: r.error ?? null,
       })),
     };
@@ -808,6 +824,8 @@ async function cmdVerifyToken(positional: string[], values: ParsedCliArgs["value
           partCount: result.partCount,
           total: bundle.total,
           expiresAt: bundle.expiresAt,
+          final: false,
+          finality: PAYROLL_PROOF_FINALITY,
           errors: result.errors,
         },
         null,
@@ -825,6 +843,8 @@ async function cmdVerifyToken(positional: string[], values: ParsedCliArgs["value
     );
     if (!result.ok) {
       for (const err of result.errors) console.error(`  - ${err}`);
+    } else {
+      console.log(`Note:     ${PAYROLL_PROOF_FINALITY}`);
     }
   }
 
@@ -833,9 +853,19 @@ async function cmdVerifyToken(positional: string[], values: ParsedCliArgs["value
   }
 }
 
-async function cmdNewReceiveKey(): Promise<void> {
-  const key = await generateReceiveKey();
+/**
+ * Print a fresh receive key as JSON. Since `@gloamtrade/sdk` 0.12.0 this is a post-quantum
+ * `gloamr2.` key (ML-KEM-768 + P-256) whose `mlkemSeed` is as secret as `privateJwk`;
+ * `--classic` makes a `gloamr1.` key (P-256 only).
+ */
+async function cmdNewReceiveKey(values: ParsedCliArgs["values"]): Promise<void> {
+  const key = await generateReceiveKey({ postQuantum: !values.classic });
   console.log(JSON.stringify(key, null, 2));
+  console.error(
+    key.mlkemSeed
+      ? "Keep privateJwk AND mlkemSeed secret: payments sealed to this gloamr2. address need both to open."
+      : "Keep privateJwk secret: it opens payments sealed to this gloamr1. address."
+  );
 }
 
 async function main(): Promise<void> {
@@ -866,7 +896,7 @@ async function main(): Promise<void> {
       await cmdVerifyToken(positional, values);
       break;
     case "new-receive-key":
-      await cmdNewReceiveKey();
+      await cmdNewReceiveKey(values);
       break;
     case "help":
       printHelp();

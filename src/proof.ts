@@ -19,6 +19,15 @@ export const PAYROLL_PROOF_PREFIX = "gloamroll1:";
 export const PAYROLL_MAX_PAYMENTS_TOTAL = 256;
 export const VERIFIER_LABEL_MAX = 80;
 
+/**
+ * A passing payroll total check is a snapshot, not settlement: each payment stays open to its
+ * sender until the payee secures it in their own balance. Same wording as official Gloam's
+ * proof checks (`app/src/lib/proofsServer.ts`) and the `finality` field of
+ * `POST /api/v1/proofs/verify`.
+ */
+export const PAYROLL_PROOF_FINALITY =
+  "Not settlement. Until each payee secures their payment in their own balance, the sender can still move it back.";
+
 export interface PayrollProofPayment {
   commitment: Hex;
   nullifier: Hex;

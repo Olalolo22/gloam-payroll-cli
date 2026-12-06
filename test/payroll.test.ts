@@ -11,6 +11,7 @@ import {
   fieldToBytes32,
   generateReceiveKey,
   hexToField,
+  isPostQuantumReceiveTag,
   makeBoundNotePoseidon,
   openSealedTicket,
   shortClaimBodyIn,
@@ -75,7 +76,12 @@ function p256CoordsFromTag(tag: string): { x: Hex; y: Hex } {
 }
 
 test("parsePayrollCsv handles delimiters, quoted thousands, gloam tags, @names, 0x refusal, and caps", async () => {
+  // SDK >= 0.12.0 makes post-quantum gloamr2. keys by default.
   const receiveKey = await generateReceiveKey();
+  assert.ok(receiveKey.tag.startsWith("gloamr2."));
+  assert.ok(isPostQuantumReceiveTag(receiveKey.tag));
+  const classicKey = await generateReceiveKey({ postQuantum: false });
+  assert.ok(classicKey.tag.startsWith("gloamr1."));
 
   const csv = [
     "name,gloam_address,amount,note",
@@ -120,10 +126,27 @@ test("parsePayrollCsv handles delimiters, quoted thousands, gloam tags, @names, 
   assert.equal(nameFromPayInput("@Ada"), "ada");
   assert.equal(nameFromPayInput("@ab"), null);
 
-  // Invalid gloamr1 tag must fail row validation.
+  // Invalid gloamr1 / gloamr2 tags must fail row validation as mistyped addresses.
   const badTag = parsePayrollCsv("name,gloam_address,amount\nEve,gloamr1.notvalid,100", 6);
   assert.equal(badTag.rows.length, 0);
   assert.equal(badTag.issues.length, 1);
+  const badPqTag = parsePayrollCsv("name,gloam_address,amount\nEve,gloamr2.notvalid,100", 6);
+  assert.equal(badPqTag.rows.length, 0);
+  assert.match(badPqTag.issues[0]?.message ?? "", /incomplete or mistyped/);
+
+  // Classic gloamr1. and post-quantum gloamr2. addresses are both accepted side by side.
+  const mixed = parsePayrollCsv(
+    `name,gloam_address,amount\nPQ,${receiveKey.tag},10\nClassic,${classicKey.tag},20`,
+    6
+  );
+  assert.equal(mixed.issues.length, 0);
+  assert.deepEqual(
+    mixed.rows.map((r) => [r.kind, r.recipient]),
+    [
+      ["gloam", receiveKey.tag],
+      ["gloam", classicKey.tag],
+    ]
+  );
 
   // Cap guard blocks runs over --max-total.
   const capped = parsePayrollCsv(csv, 6, { maxTotalWei: 2_000_000_000n });
@@ -133,7 +156,8 @@ test("parsePayrollCsv handles delimiters, quoted thousands, gloam tags, @names, 
 });
 
 test("GloamNames resolution reconstructs P-256 receive tags and resolves @name CSV rows", async () => {
-  const adaKey = await generateReceiveKey();
+  // GloamNames stores the P-256 point only, so a name resolves to the classic gloamr1. form.
+  const adaKey = await generateReceiveKey({ postQuantum: false });
   const { x, y } = p256CoordsFromTag(adaKey.tag);
 
   assert.equal(receiveTagFromPoint(x, y), adaKey.tag);
@@ -209,8 +233,9 @@ test("CSV payout export neutralizes spreadsheet formula injection", () => {
 test("note-chain private payroll + ECDH ticket + compact short claim link + gloamroll1 proof round-trip", async () => {
   const net = resolveNetwork("tempo-mainnet");
   const asset = resolveAsset(net, "USDC.e");
+  // Ada has a post-quantum gloamr2. address (ML-KEM-768 + P-256 sealing); Chidi a classic gloamr1. one.
   const adaKey = await generateReceiveKey();
-  const chidiKey = await generateReceiveKey();
+  const chidiKey = await generateReceiveKey({ postQuantum: false });
 
   const csv = [
     "name,gloam_address,amount,note",
@@ -224,6 +249,8 @@ test("note-chain private payroll + ECDH ticket + compact short claim link + gloa
   assert.equal(plan.issues.length, 0);
   assert.equal(plan.totalWei, 3_000_000_000n);
   assert.deepEqual(plan.proofParts, [3]);
+  assert.equal(plan.gloamCount, 2);
+  assert.equal(plan.postQuantumCount, 1);
 
   const funding = await makeBoundNotePoseidon(plan.totalWei, asset.address);
   const tree = new IncrementalMerkleTreePoseidon();
@@ -286,6 +313,8 @@ test("note-chain private payroll + ECDH ticket + compact short claim link + gloa
       assert.equal(opened.note, row.note);
       const memoHex = ticketToMemoBytes(delivery.sealedTicket!);
       assert.ok(memoHex.startsWith("0x") && memoHex.length > 20);
+      // Post-quantum tickets are larger but stay under the Gloam relay's 3,584-byte memo cap.
+      assert.ok((memoHex.length - 2) / 2 <= 3584);
     } else {
       assert.ok(delivery.delivery.startsWith("https://gloam.trade/c#"));
       const body = shortClaimBodyIn(delivery.delivery);
@@ -663,6 +692,16 @@ test("Solana payroll CSV parsing, planning, crash-safe reconciliation, and ledge
   assert.equal(plan.assetSymbol, "USDC");
   assert.match(plan.privacyNote, /Helius/);
 
+  const zecPlan = planSolanaPayroll({
+    csvText: `name,address,amount\nAda,${solAddr1},0.25\n`,
+    networkKey: "solana",
+    assetInput: "ZEC",
+  });
+  assert.equal(zecPlan.assetSymbol, "ZEC");
+  assert.equal(zecPlan.assetDecimals, 8);
+  assert.equal(zecPlan.totalUnits, 25_000_000n);
+  assert.ok(zecPlan.assetNote && zecPlan.assetNote.length > 0);
+
   const state = createInitialSolanaRunState({
     id: "sol-run-1",
     network: "mainnet",
@@ -692,6 +731,7 @@ test("Solana payroll CSV parsing, planning, crash-safe reconciliation, and ledge
   r1.status = "unconfirmed";
   r1.signature = "5sigDropped";
   r1.blockhash = "bh2";
+  r1.signedTx = "c3RhbGU=";
   assert.equal(
     await reconcileSolanaUnconfirmedRow(r1, "mainnet", async () => ({
       state: "dropped",
@@ -702,16 +742,23 @@ test("Solana payroll CSV parsing, planning, crash-safe reconciliation, and ledge
   assert.equal(r1.status, "queued");
   assert.equal(r1.signature, undefined);
 
+  assert.equal(r1.signedTx, undefined);
+
+  // A pending row hands its saved signed transaction to the checker so it is rebroadcast while waiting.
   const r2 = state.rows[2]!;
   r2.status = "unconfirmed";
   r2.signature = "5sigPending";
+  r2.signedTx = "AQIDBA==";
+  let seenSignedTx: string | undefined;
   assert.equal(
-    await reconcileSolanaUnconfirmedRow(r2, "mainnet", async () => ({
-      state: "pending",
-      signature: "5sigPending",
-    })),
+    await reconcileSolanaUnconfirmedRow(r2, "mainnet", async (input) => {
+      seenSignedTx = input.signedTx;
+      return { state: "pending", signature: "5sigPending" };
+    }),
     "still_pending"
   );
+  assert.equal(seenSignedTx, "AQIDBA==");
+  assert.equal(r2.signedTx, "AQIDBA==");
 
   // Missing signature halts safely.
   r2.signature = undefined;
