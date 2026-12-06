@@ -22,6 +22,7 @@ import {
   gloamReadTransport,
   hexToField,
   isNoLimit,
+  isPostQuantumReceiveTag,
   networkName,
   noteCommitmentPoseidon,
   noteNullifierPoseidon,
@@ -152,7 +153,9 @@ export function ticketToMemoBytes(ticket: string): Hex {
 
 /**
  * Create the payee delivery payload (byte-compatible with the Gloam web app):
- * - For a `gloamr1.` recipient: encrypt a `gloam1.` note package into a `gloam2t.` sealed ticket.
+ * - For a `gloamr1.` or post-quantum `gloamr2.` recipient: encrypt a `gloam1.` note package into a
+ *   `gloam2t.` sealed ticket (ML-KEM-768 + P-256 for `gloamr2.`, so it is up to ~3.2 KB; the
+ *   GloamPayMemo board and relay both accept that size).
  * - For a blank recipient: build a compact `https://gloam.trade/c#...` short claim link (using
  *   `seed` when present for ~30-char links, falling back to `gloam1.` package if needed).
  */
@@ -400,6 +403,8 @@ export interface PayrollPlanSummary {
   totalWei: bigint;
   totalFormatted: string;
   gloamCount: number;
+  /** Gloam-address rows whose recipient is a post-quantum `gloamr2.` tag (sealed with ML-KEM-768 + P-256). */
+  postQuantumCount: number;
   nameCount: number;
   linkCount: number;
   unresolvedNameCount: number;
@@ -417,6 +422,9 @@ function summarizeEvmPlan(
   fatalError: string | null
 ): PayrollPlanSummary {
   const gloamCount = rows.filter((r) => r.kind === "gloam").length;
+  const postQuantumCount = rows.filter(
+    (r) => r.kind === "gloam" && Boolean(r.recipient) && isPostQuantumReceiveTag(r.recipient)
+  ).length;
   const nameCount = rows.filter((r) => Boolean(r.payName)).length;
   const unresolvedNameCount = rows.filter((r) => Boolean(r.payName) && !r.recipient).length;
   const linkCount = rows.length - gloamCount;
@@ -441,6 +449,7 @@ function summarizeEvmPlan(
     totalWei,
     totalFormatted: formatUnits(totalWei, asset.decimals),
     gloamCount,
+    postQuantumCount,
     nameCount,
     linkCount,
     unresolvedNameCount,

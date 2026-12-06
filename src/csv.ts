@@ -10,7 +10,7 @@ export type PayeeKind = "gloam" | "link";
 export interface ParsedPayrollRow {
   line: number;
   name: string;
-  /** Gloam receive tag (`gloamr1....`), or empty string for a claim link or pending `@name`. */
+  /** Gloam receive tag (`gloamr1.…` or post-quantum `gloamr2.…`), or empty string for a claim link or pending `@name`. */
   recipient: string;
   kind: PayeeKind;
   /** Normalized Gloam name without leading `@` (e.g. `"ada"` for `"@ada"`), when the CSV used a name. */
@@ -175,7 +175,8 @@ export function parseAmountUnits(raw: string, decimals: number): bigint | null {
 
 /**
  * Parse an EVM Gloam payroll CSV/TSV/semicolon file (`name,gloam_address,amount[,note]`).
- * Supports `gloamr1.` addresses, Gloam `@names` (resolved before execution), and blank claim links.
+ * Supports `gloamr1.` and post-quantum `gloamr2.` addresses, Gloam `@names` (resolved before
+ * execution), and blank claim links.
  */
 export function parsePayrollCsv(
   text: string,
@@ -308,10 +309,10 @@ export function parsePayrollCsv(
         } else if (/^0x[0-9a-fA-F]{40}$/.test(rawRecipient)) {
           issues.push({
             line: lineNo,
-            message: `Public 0x wallet for "${name}" is refused on purpose: paying it would expose the amount on-chain. Use their Gloam address (gloamr1…), @name, or leave blank for a claim link.`,
+            message: `Public 0x wallet for "${name}" is refused on purpose: paying it would expose the amount on-chain. Use their Gloam address (gloamr1… or gloamr2…), @name, or leave blank for a claim link.`,
           });
           continue;
-        } else if (rawRecipient.startsWith("gloamr1.")) {
+        } else if (/^gloamr[12]\./.test(rawRecipient)) {
           issues.push({
             line: lineNo,
             message: `Gloam address for "${name}" is incomplete or mistyped. Copy it again from Receive.`,
@@ -320,7 +321,7 @@ export function parsePayrollCsv(
         } else {
           issues.push({
             line: lineNo,
-            message: `Not a Gloam address or @name for "${name}" (expected gloamr1…, @name, or blank for a claim link).`,
+            message: `Not a Gloam address or @name for "${name}" (expected gloamr1… or gloamr2…, @name, or blank for a claim link).`,
           });
           continue;
         }
@@ -380,14 +381,14 @@ export function applyResolvedPayrollNames(
     if (!answer || answer === "failed") {
       issues.push({
         line: row.line,
-        message: `Couldn't look up @${row.payName} for "${row.name}" just now. Check connectivity or use their gloamr1… address.`,
+        message: `Couldn't look up @${row.payName} for "${row.name}" just now. Check connectivity or use their Gloam address (gloamr1… or gloamr2…).`,
       });
       continue;
     }
     if (answer === "none") {
       issues.push({
         line: row.line,
-        message: `No one holds @${row.payName} (for "${row.name}"). Check the name or use their gloamr1… address.`,
+        message: `No one holds @${row.payName} (for "${row.name}"). Check the name or use their Gloam address (gloamr1… or gloamr2…).`,
       });
       continue;
     }

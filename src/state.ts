@@ -88,6 +88,16 @@ export interface StoredSolanaPayrollRow {
   error?: string;
   signature?: string;
   blockhash?: string;
+  /**
+   * Base64 signed transaction the SDK returned (>= 0.10.1). Lets `resume` keep rebroadcasting the
+   * same transaction while it waits, so a send that never reached a leader can still land once.
+   */
+  signedTx?: string;
+  /** True when the SDK's one automatic resend after a drop produced this signature. */
+  resent?: boolean;
+  /** Solana fee of the landed send in lamports, and who paid it (`relay` for payments). */
+  feeLamports?: string;
+  feePaidBy?: "relay" | "wallet";
   slot?: string;
   explorer?: string;
   sentAt?: number;
@@ -106,6 +116,10 @@ export interface SolanaPayrollRunState {
   mainAddress: string;
   privateAddress: string;
   fundingSignature?: string;
+  /** Blockhash and signed transaction of a funding add that was still pending; checked before topping up again. */
+  fundingBlockhash?: string;
+  fundingSignedTx?: string;
+  fundingPending?: boolean;
   status: "ready" | "running" | "paused" | "done";
   rows: StoredSolanaPayrollRow[];
 }

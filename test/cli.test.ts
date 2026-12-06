@@ -148,3 +148,20 @@ test("compiled dist/cli.js handles --version, networks, plan, status (secret-fre
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("new-receive-key makes a post-quantum gloamr2. key by default and gloamr1. with --classic", () => {
+  assert.equal(parseCliArgs(["new-receive-key", "--classic"]).values.classic, true);
+  assert.equal(parseCliArgs(["new-receive-key"]).values.classic, false);
+
+  const pq = runDistCli(["new-receive-key"]);
+  assert.equal(pq.exitCode, 0);
+  const pqKey = JSON.parse(pq.stdout) as { tag: string; mlkemSeed?: string };
+  assert.ok(pqKey.tag.startsWith("gloamr2."));
+  assert.ok(pqKey.mlkemSeed && pqKey.mlkemSeed.length > 0);
+
+  const classic = runDistCli(["new-receive-key", "--classic"]);
+  assert.equal(classic.exitCode, 0);
+  const classicKey = JSON.parse(classic.stdout) as { tag: string; mlkemSeed?: string };
+  assert.ok(classicKey.tag.startsWith("gloamr1."));
+  assert.equal(classicKey.mlkemSeed, undefined);
+});
