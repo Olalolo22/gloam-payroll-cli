@@ -17,6 +17,10 @@ The old `^0.9.0` range could never pick up 0.10 or later, so the CLI was stuck t
 - Sends now rebroadcast while waiting and are re-sent once if Solana drops them. The ledger records `resent`, the fee (`feeLamports`, `feePaidBy`) and, for a payment still pending, its signed transaction, so `resume` keeps rebroadcasting the same transaction while it checks it. `status --json` shows `resent` and `feeLamports`.
 - **No double top-up:** a funding add that was still pending is checked on `resume` before the balance is topped up again.
 
+### Asset notices and ZEC on Solana (from #2)
+- ZEC (Zcash bridged to Solana by NEAR's Omni Bridge, 8 decimals) is listed on Solana mainnet, from SDK 0.9.1.
+- `plan` and `networks` show an asset's notice (`asset.note`), such as what stays public when bridging or adding ZEC, in text and `--json` output.
+
 ### Proof wording and security
 - `verify-token` says a passing payroll total check is not settlement (`final: false` and `finality` in `--json`), matching Gloam's 4 December 2026 change.
 - Picks up SDK 0.11.1's fix that strips invisible Unicode format characters from payment notes.
