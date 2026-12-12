@@ -2,6 +2,22 @@
 
 All notable changes to `gloam-payroll-cli` are documented here.
 
+## 0.4.0 (12 December 2026)
+
+### Pays from Gloam's post-quantum vaults (SDK `^0.15.0`, from `^0.12.0`)
+On 8–9 December 2026 Gloam moved every EVM mainnet (Robinhood Chain, Tempo, Base, Ethereum, Elysium, BNB Chain) to a new vault that checks post-quantum (hash-based) proofs. `0.3.x` could not see the move: it kept funding the old vaults, and its relay requests named no vault, so the relay checked them against the new one and turned them down.
+
+- **New runs fund and pay in the post-quantum vault.** Deposits and payments are proved with the SDK's post-quantum prover (`pqProver` + `pqWasmBackend`); its files (`pq/pq_prover.wasm`, `pq/<circuit>.pqc`) are downloaded once and checked against the SDK's pinned SHA-256 like the Groth16 files.
+- **Relay requests name their vault** (SDK 0.13+), so a note is always spent in the vault it is in. The relay writes the ~152 KB payment proof in parts itself.
+- **`--direct` sends in parts.** A post-quantum payment is too big for one transaction (128 KiB on most nodes, 95,000 bytes on Robinhood Chain and Elysium), so its start is written through `GloamProofStage` first, then the payment goes as `forward()`. Those writes move nothing, and a retry writes only the parts still missing.
+- **Safer `--direct` retries.** An error on a direct payment's final transaction now leaves the row `unconfirmed` (it was `failed`), so `resume` checks the chain and re-sends the identical payment only if it did not land. Only a failed part write, which pays nothing, marks a row `failed`.
+- **Runs started before the move finish safely.** A ledger pointing at an old vault keeps proving with Groth16 against that vault while any of its money or an in-flight payment is there, so nothing is paid twice. A run none of whose money reached the old vault moves to the new vault. Any other vault address in a ledger is refused.
+- `--funding-note` refuses a note in an old vault, with how to move it.
+- `plan` and `networks` show each network's vault kind (`proofSystem`, and `oldPool` in `--json`).
+
+### `@name` payees resolve to post-quantum addresses
+GloamNamesPQ went live on Robinhood Chain mainnet on 11 December 2026 (`0xEF8103d6563e0C292655c1a8a3624b3a6171cD4a`). Names are now read there first: if the holder added a post-quantum key, the name pays their `gloamr2.` address; if not, or that read fails, it pays their classic `gloamr1.` address from GloamNames, as before. Name records now carry `classicTag` too.
+
 ## 0.3.0 (6 December 2026)
 
 ### Upgraded `@gloamtrade/sdk` to `^0.12.0` (from `0.9.0`)

@@ -1,6 +1,6 @@
 # gloam-payroll-cli
 
-Headless private CSV payroll runner and `gloamroll1:` payroll-total proof CLI built on [`@gloamtrade/sdk`](https://www.npmjs.com/package/@gloamtrade/sdk) (`0.12.x`).
+Headless private CSV payroll runner and `gloamroll1:` payroll-total proof CLI built on [`@gloamtrade/sdk`](https://www.npmjs.com/package/@gloamtrade/sdk) (`0.15.x`).
 
 Linked from the [Gloam Private Payroll docs](https://www.gloam.trade/docs/payroll#headless) as a community tool for running payroll from a server, terminal, or CI job without a browser.
 
@@ -12,6 +12,7 @@ Linked from the [Gloam Private Payroll docs](https://www.gloam.trade/docs/payrol
 
 - **EVM Private Payroll** (Robinhood Chain, Tempo, Base, Ethereum, Elysium, BNB Chain + testnets):
   - Same CSV list format as the Gloam web app: Gloam addresses (classic `gloamr1.` or the newer post-quantum `gloamr2.`), Gloam `@names` (resolved on-chain via `GloamNames`), or blank address for compact `https://gloam.trade/c#...` short claim links. Public `0x` addresses are refused on purpose.
+  - **Pays from Gloam's post-quantum vaults.** Since 9 December 2026 every Gloam EVM mainnet has a new vault whose proofs stay safe even against a future quantum computer. New runs fund and pay there automatically. Those proofs are bigger (about 150 KB for a payment), so the CLI sends them in parts when needed.
   - Sends through the Gloam relay by default (`relayIntent` + `relayMemo`), or directly from your wallet (`--direct`).
   - **Crash-safe `resume`**: Persists note openings before broadcast (`0600`). Reconciles shield deposits and in-flight rows on-chain, and re-proves any retried `unconfirmed` row with its **exact same** `(payment, change)` outputs so a late mempool confirmation can never double-pay or strand change.
   - **`gloamroll1:` total proofs**: Generates `/verify`-compatible multi-part Groth16 proofs (`payrollParts` even splits over 32-slot circuits so a 33-person run proves `17 + 16`, never `32 + 1`), scoped to a named verifier with an expiry.
@@ -93,14 +94,22 @@ Run `pnpm cli networks` (or `--json`) for live addresses and limits straight fro
 
 | Network | `--network` key | Notes |
 | --- | --- | --- |
-| Robinhood Chain | `robinhood-mainnet` | `ShieldPoolPayments`, memo board live, `gloamroll1:` proofs |
-| Tempo | `tempo-mainnet` | `ShieldPoolPayments`, memo board live, `gloamroll1:` proofs |
-| Base | `base-mainnet` | `ShieldPoolPayments`, memo board live, `gloamroll1:` proofs |
-| Ethereum | `ethereum-mainnet` | `ShieldPoolPayments`, memo board live, `gloamroll1:` proofs |
-| Elysium | `elysium-mainnet` | `ShieldPoolPayments`, memo board live, `gloamroll1:` proofs |
-| BNB Chain | `bnb-mainnet` | `ShieldPoolPayments`, memo board live; pass an archive `--rpc` / `GLOAM_RPC` (public BNB RPCs prune logs) |
+| Robinhood Chain | `robinhood-mainnet` | Post-quantum vault, memo board live, `gloamroll1:` proofs |
+| Tempo | `tempo-mainnet` | Post-quantum vault, memo board live, `gloamroll1:` proofs |
+| Base | `base-mainnet` | Post-quantum vault, memo board live, `gloamroll1:` proofs |
+| Ethereum | `ethereum-mainnet` | Post-quantum vault, memo board live, `gloamroll1:` proofs |
+| Elysium | `elysium-mainnet` | Post-quantum vault, memo board live, `gloamroll1:` proofs |
+| BNB Chain | `bnb-mainnet` | Post-quantum vault, memo board live; pass an archive `--rpc` / `GLOAM_RPC` (public BNB RPCs prune logs) |
 | Solana | `solana` / `solana-mainnet` | Helius Privacy Rings via `@gloamtrade/sdk/solana` (`SOL`, `USDC`, `USDT`, `ZEC`; no `gloamroll1:` proofs) |
-| Testnets | `robinhood`, `tempo`, `base`, `ethereum`, `solana-devnet` | For testing before mainnet runs |
+| Testnets | `robinhood`, `tempo`, `base`, `ethereum`, `solana-devnet` | For testing before mainnet runs (Base Sepolia has a post-quantum vault too) |
+
+### Runs started before the post-quantum move
+
+A run ledger from `0.3.x` or earlier points at a network's old vault. `resume` still works on it:
+
+- If any of its money is still in the old vault (or a payment was mid-flight), the run **finishes in the old vault**, so nothing is ever paid twice. The relay still serves the old vault for this. Payees can move what they receive to the new vault in the Gloam app.
+- If none of its money ever reached the old vault (the deposit never went out or failed), the rest of the run is funded and paid in the new vault.
+- A `--funding-note` that sits in the old vault is refused for new runs: move it across in the Gloam app first.
 
 ---
 
@@ -118,7 +127,7 @@ Tunde Bello,,850,Contractor invoice
 ```
 
 - **`gloamr1.…` or `gloamr2.…`**: The payment is locked so only that person can open it, then posted to Gloam's memo board so it shows up in their Gloam app on its own. `gloamr2.` is Gloam's post-quantum address: the payment is locked twice (ML-KEM-768 and P-256), so it stays private even if P-256 is broken one day. Both kinds can sit in the same CSV.
-- **`@name`**: Resolved on-chain via `GloamNames` (`0x62c435CE6886fa91e3b0e91500c6dC9219723457` on Robinhood Chain mainnet) to the holder's `gloamr1.` address, with Gloam's reserved/impersonation name blocklist applied. (Gloam is adding post-quantum keys to names too; once that goes live, names will resolve to `gloamr2.`.)
+- **`@name`**: Looked up on Robinhood Chain mainnet, with Gloam's reserved/impersonation name blocklist applied. If the name's owner has added a post-quantum key (in `GloamNamesPQ`, `0xEF8103d6563e0C292655c1a8a3624b3a6171cD4a`), the payment goes to their `gloamr2.` address; otherwise to their classic `gloamr1.` address from `GloamNames` (`0x62c435CE6886fa91e3b0e91500c6dC9219723457`).
 - **Blank**: Generates a compact `https://gloam.trade/c#...` short claim link in `runs/<id>.payouts.csv`.
 - **Public `0x…` address**: Refused on purpose so amounts are never exposed on-chain.
 
@@ -161,7 +170,7 @@ Environment variables:
 
 - `runs/*.run.json` holds private note openings (`0600`) and `runs/*.payouts.csv` holds bearer claim links (`0600`). Keep both private and never upload them as public CI artifacts.
 - Exported CSV cells starting with `=`, `+`, `-`, `@`, `\t`, or `\r` are prefixed with `'` to prevent spreadsheet formula injection.
-- Circuit `.wasm`, `.zkey`, and `payroll_total_vkey.json` files are SHA-256 verified against pinned digests and written atomically.
+- Circuit `.wasm`, `.zkey`, `payroll_total_vkey.json` and the post-quantum prover files (`pq/pq_prover.wasm`, `pq/<circuit>.pqc`) are SHA-256 verified against the digests the SDK pins, and written atomically.
 - See [SECURITY.md](./SECURITY.md) for the full threat model and vulnerability reporting.
 
 ## Development

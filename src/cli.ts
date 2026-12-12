@@ -215,6 +215,8 @@ async function cmdNetworks(values: ParsedCliArgs["values"]): Promise<void> {
     testnet: net.testnet,
     ceremony: net.ceremony,
     pool: net.pool,
+    proofSystem: net.proofSystem,
+    ...(net.legacyPool ? { oldPool: net.legacyPool.pool } : {}),
     hasMemoBoard: payMemoBoardFor(net.chainId) !== null,
     assets: net.assets.map((a) => ({
       symbol: a.symbol,
@@ -252,7 +254,9 @@ async function cmdNetworks(values: ParsedCliArgs["values"]): Promise<void> {
   console.log("EVM Mainnets (ShieldPool + gloamroll1 total proofs):");
   for (const n of evm.filter((x) => !x.testnet)) {
     const assets = n.assets.map((a) => a.symbol).join(", ");
-    console.log(`  ${n.key.padEnd(20)} chain ${String(n.chainId).padEnd(6)} · ${assets}${n.hasMemoBoard ? "" : " (no memo board)"}`);
+    console.log(
+      `  ${n.key.padEnd(20)} chain ${String(n.chainId).padEnd(6)} · ${assets}${n.proofSystem === "pq" ? " · post-quantum vault" : ""}${n.hasMemoBoard ? "" : " (no memo board)"}`
+    );
     if (n.note) console.log(`    Note: ${n.note}`);
   }
 
@@ -368,6 +372,8 @@ async function cmdPlan(positional: string[], values: ParsedCliArgs["values"]): P
           chainId: plan.chainId,
           ceremony: plan.ceremony,
           pool: plan.pool,
+          proofSystem: plan.proofSystem,
+          oldPool: plan.legacyPool,
           assetSymbol: plan.assetSymbol,
           assetAddress: plan.assetAddress,
           assetDecimals: plan.assetDecimals,
@@ -395,7 +401,9 @@ async function cmdPlan(positional: string[], values: ParsedCliArgs["values"]): P
     );
   } else {
     console.log(`Network:     ${plan.networkLabel} (${plan.networkKey}, chain ${plan.chainId}, ${plan.ceremony} keys)`);
-    console.log(`Vault pool:  ${plan.pool}`);
+    console.log(
+      `Vault pool:  ${plan.pool}${plan.proofSystem === "pq" ? " (post-quantum)" : ""}`
+    );
     console.log(`Asset:       ${plan.assetSymbol} (${plan.assetAddress}, ${plan.assetDecimals} decimals)`);
     console.log(
       `Memo board:  ${plan.hasMemoBoard ? "live (Gloam-address payees auto-notified)" : "none (share sealed gloam2t tickets manually)"}`
@@ -533,6 +541,11 @@ async function cmdRun(positional: string[], values: ParsedCliArgs["values"]): Pr
   if (fundingNoteCode) {
     const pack = decodeNotePackage(fundingNoteCode);
     const exp = await notePackageToExport(pack);
+    if (net.legacyPool && exp.pool.toLowerCase() === net.legacyPool.pool.toLowerCase()) {
+      throw new Error(
+        `That funding note is in ${net.label}'s old vault (${exp.pool}). New payroll runs pay from the post-quantum vault (${net.pool}): move the note across in the Gloam app (or cash it out and fund the run again), then pass the new note.`
+      );
+    }
     if (exp.pool.toLowerCase() !== net.pool.toLowerCase()) {
       throw new Error(`Funding note pool (${exp.pool}) does not match ${net.key} vault (${net.pool}).`);
     }
