@@ -1,9 +1,35 @@
-import { getGloamNetwork, gloamReadTransport, isReceiveTag } from "@gloamtrade/sdk";
+import { getGloamNetwork, gloamReadTransport, isPostQuantumReceiveTag, isReceiveTag } from "@gloamtrade/sdk";
 import { createPublicClient, getAddress, http, isAddress, zeroAddress, type Address, type Hex } from "viem";
 
 /** GloamNames registry on Robinhood Chain mainnet (chain 4663, block 119798738). */
 export const GLOAM_NAMES_ADDRESS: Address = "0x62c435CE6886fa91e3b0e91500c6dC9219723457";
 export const GLOAM_NAMES_CHAIN_ID = 4663;
+
+/**
+ * GloamNamesPQ on Robinhood Chain mainnet (deployed 11 Dec 2026, block 135817767, no owner).
+ * A name's holder adds the ML-KEM-768 half of a post-quantum `gloamr2.` address here, and the
+ * name then pays that address. Its `resolve` returns the registry's record plus that key.
+ */
+export const GLOAM_NAMES_PQ_ADDRESS: Address = "0xEF8103d6563e0C292655c1a8a3624b3a6171cD4a";
+
+export const GLOAM_NAMES_PQ_ABI = [
+  {
+    type: "function",
+    name: "resolve",
+    stateMutability: "view",
+    inputs: [{ name: "name", type: "string" }],
+    outputs: [
+      { name: "holder", type: "address" },
+      { name: "keyX", type: "bytes32" },
+      { name: "keyY", type: "bytes32" },
+      { name: "expires", type: "uint64" },
+      { name: "mlkemKey", type: "bytes" },
+    ],
+  },
+] as const;
+
+/** Length of an ML-KEM-768 encapsulation key (FIPS 203). */
+const MLKEM_KEY_BYTES = 1184;
 
 export const GLOAM_NAMES_ABI = [
   {
@@ -144,35 +170,75 @@ export function receiveTagFromPoint(x: string, y: string): string | null {
   return isReceiveTag(tag) ? tag : null;
 }
 
+/**
+ * Build a post-quantum `gloamr2.` receive tag from the P-256 point and the ML-KEM-768 key a name
+ * holds in GloamNamesPQ (`0x04 | x | y | mlkemKey`), checked by the SDK (point on the curve, ML-KEM
+ * key passes the FIPS 203 modulus check). Null for anything that is not a whole post-quantum address.
+ */
+export function pqReceiveTagFromKeys(x: string, y: string, mlkemKey: string): string | null {
+  const word = /^0x[0-9a-fA-F]{64}$/;
+  if (!word.test(x) || !word.test(y)) return null;
+  if (!new RegExp(`^0x[0-9a-fA-F]{${MLKEM_KEY_BYTES * 2}}$`).test(mlkemKey)) return null;
+  const bytes = Buffer.concat([
+    Buffer.from([0x04]),
+    Buffer.from(x.slice(2), "hex"),
+    Buffer.from(y.slice(2), "hex"),
+    Buffer.from(mlkemKey.slice(2), "hex"),
+  ]);
+  const tag = "gloamr2." + b64urlEncode(bytes);
+  return isPostQuantumReceiveTag(tag) ? tag : null;
+}
+
 export interface GloamNameRecord {
   name: string;
+  /** The address to pay: the post-quantum `gloamr2.` one when the holder set one in GloamNamesPQ, else `gloamr1.`. */
   tag: string;
+  /** The same person's classic `gloamr1.` address (the P-256 key alone). */
+  classicTag: string;
   holder: Address;
   expires: number;
 }
 
 export type NameLookupAnswer = GloamNameRecord | "none" | "failed";
 
-export type NameReader = (name: string) => Promise<readonly [Address, Hex, Hex, bigint]>;
+/** One name's record: GloamNames' four values, or GloamNamesPQ's five (the fifth the ML-KEM key, "0x" when none). */
+export type NameReader = (
+  name: string
+) => Promise<readonly [Address, Hex, Hex, bigint] | readonly [Address, Hex, Hex, bigint, Hex]>;
 
 /** Look up one Gloam name via a `GloamNames.resolve` reader. Never throws. */
 export async function lookupGloamName(name: string, read: NameReader): Promise<NameLookupAnswer> {
   const normalized = name.toLowerCase();
   if (!isValidGloamName(normalized) || isBlockedGloamName(normalized)) return "none";
-  let raw: readonly [Address, Hex, Hex, bigint];
+  let raw: Awaited<ReturnType<NameReader>>;
   try {
     raw = await read(normalized);
   } catch {
     return "failed";
   }
   const [holder, x, y, expires] = raw;
+  const mlkemKey = (raw as readonly unknown[])[4];
   if (!isAddress(holder) || holder === zeroAddress) return "none";
-  const tag = receiveTagFromPoint(x, y);
-  if (!tag) return "none";
-  return { name: normalized, tag, holder: getAddress(holder), expires: Number(expires) };
+  const classicTag = receiveTagFromPoint(x, y);
+  if (!classicTag) return "none";
+  // An ML-KEM key that does not make a whole gloamr2 address is left out: the name pays gloamr1.
+  const pqTag =
+    typeof mlkemKey === "string" && mlkemKey !== "0x" ? pqReceiveTagFromKeys(x, y, mlkemKey) : null;
+  return {
+    name: normalized,
+    tag: pqTag ?? classicTag,
+    classicTag,
+    holder: getAddress(holder),
+    expires: Number(expires),
+  };
 }
 
-/** Resolve a set of Gloam names against the live `GloamNames` registry on Robinhood Chain mainnet. */
+/**
+ * Resolve a set of Gloam names on Robinhood Chain mainnet: GloamNamesPQ first (it adds the
+ * post-quantum key), then the GloamNames registry when that read fails, which still gives the
+ * same person's classic `gloamr1.` address. A name whose holder cleared their post-quantum key
+ * pays `gloamr1.`.
+ */
 export async function resolveGloamNames(
   names: readonly string[],
   opts?: { rpcUrl?: string; reader?: NameReader }
@@ -190,13 +256,27 @@ export async function resolveGloamNames(
     }
     const transport = opts?.rpcUrl ? http(opts.rpcUrl) : gloamReadTransport(rhMainnet);
     const client = createPublicClient({ chain: rhMainnet.chain, transport });
-    reader = (name: string) =>
+    const readRegistry = (name: string) =>
       client.readContract({
         address: GLOAM_NAMES_ADDRESS,
         abi: GLOAM_NAMES_ABI,
         functionName: "resolve",
         args: [name],
       });
+    const readPq = (name: string) =>
+      client.readContract({
+        address: GLOAM_NAMES_PQ_ADDRESS,
+        abi: GLOAM_NAMES_PQ_ABI,
+        functionName: "resolve",
+        args: [name],
+      });
+    reader = async (name: string) => {
+      try {
+        return await readPq(name);
+      } catch {
+        return readRegistry(name);
+      }
+    };
   }
 
   const settled = await Promise.all(

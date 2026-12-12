@@ -6,7 +6,6 @@ import {
   GloamRelayError,
   PrunedLogsError,
   approvalSteps,
-  artifactProver,
   buildPrivateSendIntent,
   buildShieldBoundIntent,
   buildTransferWitness,
@@ -17,7 +16,6 @@ import {
   fieldToBytes32,
   fieldToHex,
   getGloamNetwork,
-  gloamLeafSeed,
   gloamNetworks,
   gloamReadTransport,
   hexToField,
@@ -33,18 +31,22 @@ import {
   relayMemo,
   sealToReceiveTag,
   shortClaimLink,
+  stagePlan,
   transferCallArgs,
+  writeStagedParts,
   type GloamAsset,
   type GloamNetwork,
   type GloamNetworkKey,
   type NoteExport,
   type PoseidonMerklePath,
   type PrivateSendIntent,
+  type ProofSystem,
   type Prover,
 } from "@gloamtrade/sdk";
 import {
   createPublicClient,
   createWalletClient,
+  encodeFunctionData,
   erc20Abi,
   formatUnits,
   http,
@@ -53,7 +55,7 @@ import {
   type PublicClient,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { resolveCircuitArtifacts } from "./artifacts.js";
+import { resolveVaultProver } from "./artifacts.js";
 import {
   applyResolvedPayrollNames,
   formatPayoutCsv,
@@ -69,6 +71,14 @@ import {
   type StoredNote,
   type StoredPayrollRow,
 } from "./state.js";
+import {
+  liveNetwork,
+  liveVault,
+  vaultForPool,
+  vaultLeafSeed,
+  type LiveNetwork,
+  type RunVault,
+} from "./vaults.js";
 
 const SHIELD_BOUND_ABI = [
   {
@@ -103,9 +113,12 @@ const TREE_SYNC_DELAY_MS = 1_250;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** All live EVM networks exposed by the installed `@gloamtrade/sdk` (mainnets first, testnets below). */
-export function listEvmNetworks(): GloamNetwork[] {
-  const all = gloamNetworks();
+/**
+ * All live EVM networks exposed by the installed `@gloamtrade/sdk` (mainnets first, testnets below),
+ * each pointed at its live vault: the post-quantum vault on every network that moved.
+ */
+export function listEvmNetworks(): LiveNetwork[] {
+  const all = gloamNetworks().map(liveNetwork);
   return [...all.filter((n) => !n.testnet), ...all.filter((n) => n.testnet)];
 }
 
@@ -113,7 +126,8 @@ export function isNativeAsset(asset: GloamAsset): boolean {
   return asset.address.toLowerCase() === NATIVE_ASSET.toLowerCase();
 }
 
-export function resolveNetwork(keyInput?: string): GloamNetwork {
+/** The SDK's own record of a network (its `pool` is the original vault on a network that moved). */
+export function resolveBaseNetwork(keyInput?: string): GloamNetwork {
   const key = (keyInput?.trim() || "robinhood") as GloamNetworkKey;
   const net = getGloamNetwork(key);
   if (!net) {
@@ -123,6 +137,11 @@ export function resolveNetwork(keyInput?: string): GloamNetwork {
     );
   }
   return net;
+}
+
+/** A network pointed at its live vault (where new payroll money goes): the post-quantum vault where one exists. */
+export function resolveNetwork(keyInput?: string): LiveNetwork {
+  return liveNetwork(resolveBaseNetwork(keyInput));
 }
 
 export function resolveAsset(net: GloamNetwork, assetInput?: string): GloamAsset {
@@ -393,6 +412,10 @@ export interface PayrollPlanSummary {
   chainId: number;
   ceremony: "dev" | "production";
   pool: Address;
+  /** How the live vault checks proofs: "pq" (post-quantum, hash-based) or "groth16". */
+  proofSystem: ProofSystem;
+  /** The network's old vault, where notes made before Gloam's post-quantum move still sit (null if none). */
+  legacyPool: Address | null;
   assetSymbol: string;
   assetAddress: Address;
   assetDecimals: number;
@@ -414,7 +437,7 @@ export interface PayrollPlanSummary {
 }
 
 function summarizeEvmPlan(
-  net: GloamNetwork,
+  net: LiveNetwork,
   asset: GloamAsset,
   rows: ParsedPayrollRow[],
   issues: CsvRowIssue[],
@@ -439,6 +462,8 @@ function summarizeEvmPlan(
     chainId: net.chainId,
     ceremony: ceremonyForChainId(net.chainId),
     pool: net.pool,
+    proofSystem: net.proofSystem,
+    legacyPool: net.legacyPool?.pool ?? null,
     assetSymbol: asset.symbol,
     assetAddress: asset.address,
     assetDecimals: asset.decimals,
@@ -527,7 +552,8 @@ export async function planPayrollWithNames(args: {
 
 export function createInitialRunState(args: {
   id: string;
-  net: GloamNetwork;
+  /** Use `resolveNetwork` (the live vault): a new run always funds and pays there. */
+  net: LiveNetwork;
   asset: GloamAsset;
   rows: ParsedPayrollRow[];
   relay: boolean;
@@ -763,8 +789,12 @@ export interface ExecutePayrollOptions {
 export async function executePayrollRun(opts: ExecutePayrollOptions): Promise<PayrollRunState> {
   const log = opts.log ?? console.log;
   const { state, stateFilePath } = opts;
-  const net = resolveNetwork(state.networkKey);
+  const baseNet = resolveBaseNetwork(state.networkKey);
+  const net = liveNetwork(baseNet);
   const asset = resolveAsset(net, state.asset);
+  // The vault this run proves and pays against: the live one, or (a run started before Gloam's
+  // post-quantum move) the old one it was funded in. Anything else is refused.
+  let vault: RunVault = vaultForPool(baseNet, state.pool);
   const transport = opts.rpcUrl ? http(opts.rpcUrl) : gloamReadTransport(net);
   const publicClient = createPublicClient({ chain: net.chain, transport });
 
@@ -777,7 +807,7 @@ export async function executePayrollRun(opts: ExecutePayrollOptions): Promise<Pa
     throw new Error("Direct submission (--direct) requires GLOAM_PAY_KEY.");
   }
 
-  const poolReader = makePoolReader(publicClient, net.pool);
+  let poolReader = makePoolReader(publicClient, vault.pool);
   const memoBoard = payMemoBoardFor(net.chainId);
   const relayOpts = opts.relayUrl ? { url: opts.relayUrl } : undefined;
 
@@ -834,8 +864,36 @@ export async function executePayrollRun(opts: ExecutePayrollOptions): Promise<Pa
     }
   }
 
+  // A run started before Gloam's post-quantum move.
+  if (vault.legacy) {
+    const inFlight = state.rows.some((r) => r.status === "unconfirmed");
+    if (!state.activeNote && !inFlight) {
+      // Nothing of this run is left in the old vault: fund and pay the rest in the live vault.
+      // This only happens when the run's funding never landed (a deposit that was never sent or
+      // reverted), because a landed funding note covers every unpaid row and only reaches zero
+      // once all are paid. So no row was paid from the old vault, and the run's total proof
+      // still covers one vault.
+      vault = liveVault(baseNet);
+      state.pool = vault.pool;
+      poolReader = makePoolReader(publicClient, vault.pool);
+      saveRunState(stateFilePath, state);
+      log(`This run started in ${net.label}'s old vault; nothing of it is left there, so the rest is funded and paid in the post-quantum vault (${vault.pool}).`);
+    } else {
+      log(
+        `This run started in ${net.label}'s old vault (${vault.pool}) before Gloam's post-quantum move. It finishes there so no payment can be sent twice; payees can move what they receive to the new vault in the Gloam app.`
+      );
+    }
+  }
+
   // Step 1: Fund the private balance with a bound shield deposit if no funding note is active.
   if (!state.activeNote) {
+    if (vault.legacy) {
+      state.status = "paused";
+      saveRunState(stateFilePath, state);
+      throw new Error(
+        `This run's funding note in the old vault is gone while a payment is still unconfirmed. The old vault takes no new deposits; check the row in "status" before going further.`
+      );
+    }
     if (!walletClient || !account) {
       state.status = "paused";
       saveRunState(stateFilePath, state);
@@ -850,18 +908,17 @@ export async function executePayrollRun(opts: ExecutePayrollOptions): Promise<Pa
       );
     }
 
-    log(`Resolving shield circuit artifacts (${ceremonyForChainId(net.chainId)} keys)...`);
-    const shieldArtifacts = await resolveCircuitArtifacts("shield", net.chainId, {
+    log(`Resolving shield prover (${proverLabel(vault.proofSystem, net.chainId)})...`);
+    const proveShield = await resolveVaultProver("shield", net.chainId, vault.proofSystem, {
       cacheDir: opts.circuitsCacheDir,
     });
-    const proveShield = artifactProver(shieldArtifacts);
 
     if (!isNativeAsset(asset)) {
       const allowance = await publicClient.readContract({
         address: asset.address,
         abi: erc20Abi,
         functionName: "allowance",
-        args: [account.address, net.pool],
+        args: [account.address, vault.pool],
       });
       const steps = approvalSteps(net.chainId, asset.address, allowance, remainingWei);
       for (const stepAmount of steps) {
@@ -870,7 +927,7 @@ export async function executePayrollRun(opts: ExecutePayrollOptions): Promise<Pa
           address: asset.address,
           abi: erc20Abi,
           functionName: "approve",
-          args: [net.pool, stepAmount],
+          args: [vault.pool, stepAmount],
         });
         await publicClient.waitForTransactionReceipt({ hash: approveHash });
       }
@@ -881,7 +938,7 @@ export async function executePayrollRun(opts: ExecutePayrollOptions): Promise<Pa
       amountWei: remainingWei,
       asset: asset.address,
       chainId: net.chainId,
-      poolAddress: net.pool,
+      poolAddress: vault.pool,
       prove: proveShield,
       client: publicClient,
     });
@@ -902,6 +959,24 @@ export async function executePayrollRun(opts: ExecutePayrollOptions): Promise<Pa
       Hex,
       Hex,
     ];
+    // A deposit comes from the payer's own wallet (the vault pulls the tokens from msg.sender),
+    // so it can never go through GloamProofStage. The ~61 KB post-quantum shield proof fits
+    // one transaction on every chain Gloam runs on; refuse plainly if that ever changes.
+    const shieldCall = encodeFunctionData({
+      abi: SHIELD_BOUND_ABI,
+      functionName: "shieldBound",
+      args: [argAsset, argAmount, argCommitment, argProof],
+    });
+    if (stagePlan(net.chainId, shieldIntent.exec.poolAddress, shieldCall)) {
+      state.activeNote = null;
+      state.fundingShieldSent = undefined;
+      state.status = "paused";
+      saveRunState(stateFilePath, state);
+      throw new Error(
+        `The shield deposit is too large for one transaction on ${net.label}. Fund the run from the Gloam app and pass --funding-note.`
+      );
+    }
+
     let shieldHash: Hex;
     try {
       shieldHash = await walletClient.writeContract({
@@ -939,17 +1014,16 @@ export async function executePayrollRun(opts: ExecutePayrollOptions): Promise<Pa
     saveRunState(stateFilePath, state);
   }
 
-  // Step 2: Prepare transfer prover and incremental Merkle tree sync.
-  log(`Resolving transfer circuit artifacts (${ceremonyForChainId(net.chainId)} keys)...`);
-  const transferArtifacts = await resolveCircuitArtifacts("transfer", net.chainId, {
+  // Step 2: Prepare transfer prover and incremental Merkle tree sync for this run's vault.
+  log(`Resolving transfer prover (${proverLabel(vault.proofSystem, net.chainId)})...`);
+  const proveTransfer = await resolveVaultProver("transfer", net.chainId, vault.proofSystem, {
     cacheDir: opts.circuitsCacheDir,
   });
-  const proveTransfer = artifactProver(transferArtifacts);
 
   const treeSync = createTreeSync(publicClient, {
-    pool: net.pool,
-    fromBlock: net.deployBlock,
-    seed: gloamLeafSeed(net.key),
+    pool: vault.pool,
+    fromBlock: vault.deployBlock,
+    seed: vaultLeafSeed(baseNet, vault),
     verifyRoot: true,
   });
 
@@ -1009,7 +1083,7 @@ export async function executePayrollRun(opts: ExecutePayrollOptions): Promise<Pa
       );
       prepared = await prepareSamePayrollTransfer({
         chainId: net.chainId,
-        pool: net.pool,
+        pool: vault.pool,
         asset: asset.address,
         spendSecret: row.spendSecret!,
         spendAmountWei: BigInt(row.spendAmountWei!),
@@ -1034,7 +1108,7 @@ export async function executePayrollRun(opts: ExecutePayrollOptions): Promise<Pa
       );
       prepared = await preparePayrollTransfer({
         chainId: net.chainId,
-        pool: net.pool,
+        pool: vault.pool,
         asset: asset.address,
         spendSecret: funding.secret,
         spendAmountWei: BigInt(funding.amountWei),
@@ -1046,7 +1120,7 @@ export async function executePayrollRun(opts: ExecutePayrollOptions): Promise<Pa
 
       const delivery = await buildPaymentDelivery({
         chainId: net.chainId,
-        pool: net.pool,
+        pool: vault.pool,
         asset: asset.address,
         kind: row.kind,
         recipient: row.recipient,
@@ -1081,27 +1155,29 @@ export async function executePayrollRun(opts: ExecutePayrollOptions): Promise<Pa
     let txHash: Hex;
     try {
       if (state.relay) {
+        // SDK 0.13+ names the vault (`pool`) in the request, so the relay spends the note in the
+        // vault it is in. The relay writes a post-quantum proof in parts itself.
         txHash = await relayIntent(prepared.intent, relayOpts);
       } else {
-        const [proof, root, nullifier, commitments] = prepared.intent.exec.args as readonly [
-          Hex,
-          Hex,
-          Hex,
-          readonly [Hex, Hex],
-        ];
-        txHash = await walletClient!.writeContract({
-          address: prepared.intent.exec.poolAddress,
-          abi: POOL_TRANSFER_ABI,
-          functionName: "transfer",
-          args: [proof, root, nullifier, commitments],
-        });
+        txHash = await sendDirectTransfer(
+          walletClient!,
+          publicClient,
+          net.chainId,
+          prepared.intent.exec.poolAddress,
+          prepared.intent.exec.args as TransferArgs,
+          log
+        );
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       row.error = msg;
-      // Only mark "failed" when we are sure nothing was sent; ambiguous relay/network errors stay "unconfirmed".
+      // Only mark "failed" when we are sure nothing was paid. Ambiguous relay/network errors, and
+      // any error from a direct send's final transaction, stay "unconfirmed": "resume" then checks
+      // the chain and re-sends the identical payment only if it did not land.
       const definitelyNotSent =
-        err instanceof GloamRelayError ? !RELAY_MAYBE_SENT.has(err.code) : !state.relay && !row.txHash;
+        err instanceof GloamRelayError
+          ? !RELAY_MAYBE_SENT.has(err.code)
+          : err instanceof StagedPartsError;
       if (definitelyNotSent) {
         row.status = "failed";
       }
@@ -1209,4 +1285,72 @@ async function maybePostMemo(
       `  Warning: payment settled, but posting the memo failed (${err instanceof Error ? err.message : String(err)}). Sealed ticket is saved in the payout export.`
     );
   }
+}
+
+type TransferArgs = readonly [Hex, Hex, Hex, readonly [Hex, Hex]];
+
+/** Writing part of a post-quantum proof failed: those writes move nothing, so nothing was paid. */
+export class StagedPartsError extends Error {
+  constructor(cause: unknown) {
+    super(
+      `Writing part of the proof failed, so nothing was paid: ${cause instanceof Error ? cause.message : String(cause)}`,
+      { cause }
+    );
+    this.name = "StagedPartsError";
+  }
+}
+
+function proverLabel(proofSystem: ProofSystem, chainId: number): string {
+  return proofSystem === "pq"
+    ? "post-quantum prover"
+    : `Groth16, ${ceremonyForChainId(chainId)} keys`;
+}
+
+/**
+ * A private send from the payer's own wallet (`--direct`). A post-quantum transfer proof (~152 KB)
+ * is larger than one transaction takes (128 KiB on most nodes, 95,000 bytes on Robinhood Chain and
+ * Elysium), so its start is written first through GloamProofStage, then the send goes as
+ * `forward()`. The writes move nothing; a retry writes only the parts not on chain yet.
+ */
+async function sendDirectTransfer(
+  walletClient: ReturnType<typeof createWalletClient>,
+  publicClient: PublicClient,
+  chainId: number,
+  pool: Address,
+  args: TransferArgs,
+  log: (msg: string) => void
+): Promise<Hex> {
+  const call = encodeFunctionData({ abi: POOL_TRANSFER_ABI, functionName: "transfer", args });
+  const plan = stagePlan(chainId, pool, call);
+  if (!plan) {
+    return walletClient.sendTransaction({
+      to: pool,
+      data: call,
+      chain: walletClient.chain,
+      account: walletClient.account!,
+    });
+  }
+  try {
+    const sent = await writeStagedParts(
+      (tx) =>
+        walletClient.sendTransaction({
+          to: tx.to,
+          data: tx.data,
+          chain: walletClient.chain,
+          account: walletClient.account!,
+        }),
+      publicClient,
+      plan,
+      (done, of) => log(`  Writing proof part ${done + 1}/${of}...`)
+    );
+    if (sent > 0) log(`  Proof parts written (${sent} transaction${sent === 1 ? "" : "s"}).`);
+  } catch (err) {
+    throw new StagedPartsError(err);
+  }
+  return walletClient.sendTransaction({
+    to: plan.stage,
+    data: plan.forward,
+    chain: walletClient.chain,
+    account: walletClient.account!,
+  });
 }

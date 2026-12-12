@@ -4,10 +4,20 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   GLOAM_ARTIFACTS_URL,
+  PQ_ARTIFACTS,
+  PQ_NOT_READY_MESSAGE,
+  artifactProver,
   ceremonyForChainId,
   circuitArtifactFiles,
+  pqArtifactsReady,
+  pqProver,
+  pqWasmBackend,
   type CeremonyKind,
   type GloamCircuit,
+  type PqCircuit,
+  type PqWasmBackend,
+  type ProofSystem,
+  type Prover,
 } from "@gloamtrade/sdk";
 
 /**
@@ -117,4 +127,60 @@ export async function loadPayrollVkey(
   const spec = PAYROLL_TOTAL_VKEYS[ceremony];
   const file = await ensureVerifiedFile(cacheDir, spec.path, spec.sha256, baseUrl);
   return JSON.parse(readFileSync(file, "utf8")) as unknown;
+}
+
+let pqBackend: { key: string; backend: Promise<PqWasmBackend> } | null = null;
+
+/** pq-core's prover module (pinned `pq/pq_prover.wasm`), downloaded and checked once, then kept for the process. */
+function loadPqBackend(cacheDir: string, baseUrl: string): Promise<PqWasmBackend> {
+  const key = `${cacheDir}|${baseUrl}`;
+  if (!pqBackend || pqBackend.key !== key) {
+    const backend = (async () => {
+      const file = await ensureVerifiedFile(cacheDir, PQ_ARTIFACTS.prover.file, PQ_ARTIFACTS.prover.sha256, baseUrl);
+      return pqWasmBackend(readFileSync(file));
+    })();
+    const entry = { key, backend };
+    pqBackend = entry;
+    // A failed download or start is not kept, so the next proof tries again.
+    backend.catch(() => {
+      if (pqBackend === entry) pqBackend = null;
+    });
+  }
+  return pqBackend.backend;
+}
+
+/**
+ * The prover for `circuit` on the vault being paid from.
+ * - `groth16` (the old vaults): snarkjs with the pinned `.wasm` + `.zkey` for the chain's key set.
+ * - `pq` (the post-quantum vaults): pq-core's WebAssembly prover with the circuit's pinned `.pqc`
+ *   blob and the same circom witness generator (`.wasm`). Proofs are about 61 KB (shield) and
+ *   152 KB (transfer). Each proof's randomness is drawn inside the SDK's backend; nothing here
+ *   passes a seed. Every file is checked against the SHA-256 the SDK pins before use.
+ */
+export async function resolveVaultProver(
+  circuit: PqCircuit,
+  chainId: number,
+  proofSystem: ProofSystem,
+  opts?: { cacheDir?: string; baseUrl?: string }
+): Promise<Prover> {
+  if (proofSystem === "groth16") {
+    return artifactProver(await resolveCircuitArtifacts(circuit, chainId, opts));
+  }
+  if (!pqArtifactsReady()) throw new Error(PQ_NOT_READY_MESSAGE);
+  const ceremony = ceremonyForChainId(chainId);
+  const cacheDir = opts?.cacheDir ?? defaultCircuitsCacheDir();
+  const baseUrl = opts?.baseUrl ?? GLOAM_ARTIFACTS_URL;
+  const blobSpec = PQ_ARTIFACTS.blob[circuit];
+  const witnessSpec = circuitArtifactFiles(circuit, ceremony);
+  // Fetch and check everything up front, so a bad download fails before any note is made.
+  const [blobFile, witnessFile] = await Promise.all([
+    ensureVerifiedFile(cacheDir, blobSpec.file, blobSpec.sha256, baseUrl),
+    ensureVerifiedFile(cacheDir, witnessSpec.wasm, witnessSpec.sha256.wasm, baseUrl),
+  ]);
+  const backend = await loadPqBackend(cacheDir, baseUrl);
+  return pqProver({
+    backend,
+    circuit,
+    load: async () => ({ blob: readFileSync(blobFile), wasm: readFileSync(witnessFile) }),
+  });
 }
