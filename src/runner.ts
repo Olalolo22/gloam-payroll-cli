@@ -42,6 +42,7 @@ import {
   type PrivateSendIntent,
   type ProofSystem,
   type Prover,
+  type ShortAddressReader,
 } from "@gloamtrade/sdk";
 import {
   createPublicClient,
@@ -58,6 +59,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { resolveVaultProver } from "./artifacts.js";
 import {
   applyResolvedPayrollNames,
+  applyResolvedShortAddresses,
   formatPayoutCsv,
   parsePayrollCsv,
   type CsvRowIssue,
@@ -65,6 +67,7 @@ import {
   type PayoutExportRow,
 } from "./csv.js";
 import { resolveGloamNames, type NameLookupAnswer, type NameReader } from "./names.js";
+import { resolveShortAddresses } from "./shortAddress.js";
 import {
   saveRunState,
   type PayrollRunState,
@@ -426,11 +429,14 @@ export interface PayrollPlanSummary {
   totalWei: bigint;
   totalFormatted: string;
   gloamCount: number;
-  /** Gloam-address rows whose recipient is a post-quantum `gloamr2.` tag (sealed with ML-KEM-768 + P-256). */
+  /** Gloam-address rows paid at a post-quantum address: `gloamr2.`, or a short `gloamr3.` (sealed with ML-KEM-768 + P-256). */
   postQuantumCount: number;
   nameCount: number;
+  /** Rows whose CSV recipient is a short `gloamr3.` address. */
+  shortCount: number;
   linkCount: number;
   unresolvedNameCount: number;
+  unresolvedShortCount: number;
   proofParts: number[];
   perDepositLimitWei: bigint | null;
   exceedsSingleDepositLimit: boolean;
@@ -446,8 +452,10 @@ function summarizeEvmPlan(
 ): PayrollPlanSummary {
   const gloamCount = rows.filter((r) => r.kind === "gloam").length;
   const postQuantumCount = rows.filter(
-    (r) => r.kind === "gloam" && Boolean(r.recipient) && isPostQuantumReceiveTag(r.recipient)
+    (r) => r.kind === "gloam" && (Boolean(r.shortTag) || (Boolean(r.recipient) && isPostQuantumReceiveTag(r.recipient)))
   ).length;
+  const shortCount = rows.filter((r) => Boolean(r.shortTag)).length;
+  const unresolvedShortCount = rows.filter((r) => Boolean(r.shortTag) && !r.recipient).length;
   const nameCount = rows.filter((r) => Boolean(r.payName)).length;
   const unresolvedNameCount = rows.filter((r) => Boolean(r.payName) && !r.recipient).length;
   const linkCount = rows.length - gloamCount;
@@ -476,8 +484,10 @@ function summarizeEvmPlan(
     gloamCount,
     postQuantumCount,
     nameCount,
+    shortCount,
     linkCount,
     unresolvedNameCount,
+    unresolvedShortCount,
     proofParts: payrollParts(rows.length),
     perDepositLimitWei,
     exceedsSingleDepositLimit:
@@ -485,7 +495,7 @@ function summarizeEvmPlan(
   };
 }
 
-/** Synchronous offline payroll planning (does not resolve `@name` recipients on chain). */
+/** Synchronous offline payroll planning (does not look up `@name` or short-address recipients on chain). */
 export function planPayroll(args: {
   csvText: string;
   networkKey?: string;
@@ -502,7 +512,8 @@ export function planPayroll(args: {
 
 /**
  * Full payroll planning: parses the CSV and resolves any Gloam `@name` recipients
- * against `GloamNames` on Robinhood Chain mainnet (unless `offline: true`).
+ * against `GloamNames` on Robinhood Chain mainnet, and any short `gloamr3.` address against Base
+ * mainnet (unless `offline: true`).
  */
 export async function planPayrollWithNames(args: {
   csvText: string;
@@ -512,6 +523,7 @@ export async function planPayrollWithNames(args: {
   offline?: boolean;
   namesRpcUrl?: string;
   nameReader?: NameReader;
+  shortAddressReader?: ShortAddressReader;
 }): Promise<{ plan: PayrollPlanSummary; resolvedNames: Map<string, NameLookupAnswer> }> {
   const net = resolveNetwork(args.networkKey);
   const asset = resolveAsset(net, args.assetInput);
@@ -523,22 +535,27 @@ export async function planPayrollWithNames(args: {
     .map((r) => r.payName)
     .filter((n): n is string => Boolean(n));
 
+  const pendingShorts = parsed.rows
+    .map((r) => r.shortTag)
+    .filter((t): t is string => Boolean(t));
+
   const resolvedNames = new Map<string, NameLookupAnswer>();
-  if (pendingNames.length === 0 || args.offline) {
+  if ((pendingNames.length === 0 && pendingShorts.length === 0) || args.offline) {
     return {
       plan: summarizeEvmPlan(net, asset, parsed.rows, parsed.issues, parsed.totalWei, parsed.fatalError),
       resolvedNames,
     };
   }
 
-  const answers = await resolveGloamNames(pendingNames, {
-    rpcUrl: args.namesRpcUrl,
-    reader: args.nameReader,
-  });
+  const [answers, shortAnswers] = await Promise.all([
+    resolveGloamNames(pendingNames, { rpcUrl: args.namesRpcUrl, reader: args.nameReader }),
+    resolveShortAddresses(pendingShorts, { reader: args.shortAddressReader }),
+  ]);
   for (const [k, v] of answers) resolvedNames.set(k, v);
 
-  const applied = applyResolvedPayrollNames(parsed.rows, answers);
-  const combinedIssues = [...parsed.issues, ...applied.issues].sort((a, b) => a.line - b.line);
+  const named = applyResolvedPayrollNames(parsed.rows, answers);
+  const applied = applyResolvedShortAddresses(named.rows, shortAnswers);
+  const combinedIssues = [...parsed.issues, ...named.issues, ...applied.issues].sort((a, b) => a.line - b.line);
   let fatalError = parsed.fatalError;
   if (!fatalError && args.maxTotalWei !== undefined && applied.totalWei > args.maxTotalWei) {
     fatalError = `Run total (${applied.totalWei.toString()} base units) exceeds configured --max-total cap (${args.maxTotalWei.toString()}).`;
@@ -582,6 +599,7 @@ export function createInitialRunState(args: {
       recipient: r.recipient,
       kind: r.kind,
       ...(r.payName ? { payName: r.payName } : {}),
+      ...(r.shortTag ? { shortTag: r.shortTag } : {}),
       amountInput: r.amountInput,
       amountWei: r.amountWei.toString(),
       note: r.note,

@@ -16,7 +16,10 @@ import {
   isPostQuantumReceiveTag,
   makeBoundNotePoseidon,
   openSealedTicket,
+  parseShortReceiveTag,
+  shortAddressKeyBytes,
   shortClaimBodyIn,
+  shortReceiveTag,
 } from "@gloamtrade/sdk";
 import type { Hex } from "viem";
 import {
@@ -263,6 +266,96 @@ test("GloamNamesPQ resolution pays a name's post-quantum gloamr2. address, else 
   assert.equal(plan.issues.length, 0);
   assert.equal(plan.validRows[0]!.recipient, adaKey.tag);
   assert.equal(plan.postQuantumCount, 1);
+});
+
+test("short gloamr3. addresses are looked up, checked, and paid at the full address they lead to", async () => {
+  const [adaKey, bolaKey, chidiKey, dayoKey, efeKey] = await Promise.all(
+    Array.from({ length: 5 }, () => generateReceiveKey())
+  );
+  const shortOf = (tag: string) => shortReceiveTag(tag)!;
+  const partOf = (tag: string) => parseShortReceiveTag(shortOf(tag))!.part.toLowerCase();
+  const written = (tag: string) => `0x00${shortAddressKeyBytes(tag)!.slice(2)}` as Hex;
+
+  // What the reader finds on Base: Ada's keys are written, Bola's are not, Chidi's address holds
+  // Dayo's keys (a lying RPC), and Efe's lookup fails.
+  let reads = 0;
+  const reader = {
+    getCode: async ({ address }: { address: string }): Promise<Hex | undefined> => {
+      reads++;
+      const at = address.toLowerCase();
+      if (at === partOf(adaKey!.tag)) return written(adaKey!.tag);
+      if (at === partOf(chidiKey!.tag)) return written(dayoKey!.tag);
+      if (at === partOf(efeKey!.tag)) throw new Error("RPC down");
+      return undefined;
+    },
+  };
+
+  const ada = shortOf(adaKey!.tag);
+  assert.match(ada, /^gloamr3\..{28}$/);
+
+  // Offline: accepted, counted, and marked as not looked up.
+  const csvText = `name,gloam_address,amount\nAda,${ada},10\nAda again,${ada},5\nTunde,,20`;
+  const offline = planPayroll({ csvText, networkKey: "base-mainnet", assetInput: "USDC" });
+  assert.equal(offline.issues.length, 0);
+  assert.deepEqual([offline.shortCount, offline.unresolvedShortCount, offline.postQuantumCount], [2, 2, 2]);
+  assert.equal(offline.validRows[0]!.recipient, "");
+
+  const { plan } = await planPayrollWithNames({
+    csvText,
+    networkKey: "base-mainnet",
+    assetInput: "USDC",
+    shortAddressReader: reader,
+  });
+  assert.equal(plan.issues.length, 0);
+  assert.equal(reads, 1, "the same short address is read once");
+  assert.deepEqual([plan.shortCount, plan.unresolvedShortCount, plan.gloamCount, plan.linkCount], [2, 0, 2, 1]);
+  assert.equal(plan.validRows[0]!.recipient, adaKey!.tag);
+  assert.equal(plan.validRows[0]!.shortTag, ada);
+  assert.equal(plan.totalWei, 35_000_000n);
+
+  // The ledger keeps the full address, so resume pays the same person without another lookup.
+  const net = resolveNetwork("base-mainnet");
+  const asset = resolveAsset(net, "USDC");
+  const state = createInitialRunState({ id: "short", net, asset, rows: plan.validRows, relay: true, activeNote: null });
+  assert.equal(state.rows[0]!.recipient, adaKey!.tag);
+  assert.equal(state.rows[0]!.shortTag, ada);
+  assert.equal(state.rows[2]!.shortTag, undefined);
+
+  // Ada opens a payment sealed to what her short address resolved to.
+  const note = await makeBoundNotePoseidon(10_000_000n, asset.address);
+  const { sealedTicket } = await buildPaymentDelivery({
+    chainId: net.chainId,
+    pool: net.pool,
+    asset: asset.address,
+    kind: "gloam",
+    recipient: state.rows[0]!.recipient,
+    amountWei: 10_000_000n,
+    secret: note.secret as Hex,
+    commitment: note.commitment as Hex,
+  });
+  assert.ok(decodeNotePackage(await openSealedTicket(sealedTicket!, adaKey!)));
+
+  // Anything that does not lead to exactly that person's address blocks the row before a run starts.
+  const bad = await planPayrollWithNames({
+    csvText: [
+      "name,gloam_address,amount",
+      `Bola,${shortOf(bolaKey!.tag)},10`,
+      `Chidi,${shortOf(chidiKey!.tag)},10`,
+      `Efe,${shortOf(efeKey!.tag)},10`,
+      `Cut,${ada.slice(0, -2)},10`,
+      "Tunde,,20",
+    ].join("\n"),
+    networkKey: "base-mainnet",
+    assetInput: "USDC",
+    shortAddressReader: reader,
+  });
+  assert.deepEqual(bad.plan.issues.map((i) => i.line), [2, 3, 4, 5]);
+  assert.match(bad.plan.issues[0]!.message, /"Bola".*not on chain/);
+  assert.match(bad.plan.issues[1]!.message, /"Chidi".*does not lead to a whole Gloam address/);
+  assert.match(bad.plan.issues[2]!.message, /"Efe".*just now/);
+  assert.match(bad.plan.issues[3]!.message, /"Cut" is incomplete or mistyped/);
+  assert.equal(bad.plan.validRows.length, 1);
+  assert.equal(bad.plan.totalWei, 20_000_000n);
 });
 
 test("networks point new runs at the post-quantum vaults and still recognise the old ones", () => {

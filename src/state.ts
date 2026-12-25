@@ -23,6 +23,8 @@ export interface StoredPayrollRow {
   kind: PayeeKind;
   /** Gloam name without leading `@`, when the CSV paid a `@name`. */
   payName?: string;
+  /** The short `gloamr3.` address the CSV used. `recipient` is the full address it led to when the run started. */
+  shortTag?: string;
   amountInput: string;
   amountWei: string;
   note: string;

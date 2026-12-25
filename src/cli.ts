@@ -162,7 +162,7 @@ function printHelp(): void {
   console.log(`gloam-payroll v${CLI_VERSION} — Headless private CSV payroll & gloamroll1 proof CLI on @gloamtrade/sdk
 
 Commands:
-  plan <csv> [options]          Validate CSV (gloamr1./gloamr2., @name, claim link, or Solana), check limits, and print plan
+  plan <csv> [options]          Validate CSV (Gloam address, @name, claim link, or Solana), check limits, and print plan
   run <csv> [options]           Execute private payroll on EVM or Solana and write crash-safe ledger + payout CSV
   resume <run.json> [options]   Reconcile in-flight rows against the chain and finish remaining payments
   status <run.json> [--json]    Inspect run progress safely (prints no private keys or note secrets)
@@ -180,7 +180,7 @@ Options:
   --direct                      EVM: sign transfers with GLOAM_PAY_KEY instead of the Gloam relay
   --funding-note <gloam1...>    EVM: spend an existing private note package instead of shielding a new deposit
   --no-add                      Solana: spend existing private balance only; refuse to top up from main wallet
-  --offline                     Skip on-chain @name lookup during "plan"
+  --offline                     Skip on-chain @name and short-address lookups during "plan"
   --allow-partial               Allow "prove" on an incomplete EVM run (proves only paid rows)
   --state <file>                Path for crash-safe run ledger (default: runs/<id>.run.json)
   -o, --out <file>              Path for payout CSV export (or proof output for "prove")
@@ -382,8 +382,10 @@ async function cmdPlan(positional: string[], values: ParsedCliArgs["values"]): P
           gloamCount: plan.gloamCount,
           postQuantumCount: plan.postQuantumCount,
           nameCount: plan.nameCount,
+          shortCount: plan.shortCount,
           linkCount: plan.linkCount,
           unresolvedNameCount: plan.unresolvedNameCount,
+          unresolvedShortCount: plan.unresolvedShortCount,
           totalWei: plan.totalWei.toString(),
           totalFormatted: plan.totalFormatted,
           proofParts: plan.proofParts,
@@ -392,6 +394,9 @@ async function cmdPlan(positional: string[], values: ParsedCliArgs["values"]): P
           resolvedNames: plan.validRows
             .filter((r) => r.payName && r.recipient)
             .map((r) => ({ line: r.line, payName: `@${r.payName}`, recipient: r.recipient })),
+          resolvedShortAddresses: plan.validRows
+            .filter((r) => r.shortTag && r.recipient)
+            .map((r) => ({ line: r.line, shortAddress: r.shortTag, recipient: r.recipient })),
           issues: plan.issues,
           fatalError: plan.fatalError,
         },
@@ -409,9 +414,10 @@ async function cmdPlan(positional: string[], values: ParsedCliArgs["values"]): P
       `Memo board:  ${plan.hasMemoBoard ? "live (Gloam-address payees auto-notified)" : "none (share sealed gloam2t tickets manually)"}`
     );
     const nameSuffix = plan.nameCount > 0 ? `, incl. ${plan.nameCount} @name` : "";
+    const shortSuffix = plan.shortCount > 0 ? `, ${plan.shortCount} short address` : "";
     const pqSuffix = plan.postQuantumCount > 0 ? `, ${plan.postQuantumCount} post-quantum` : "";
     console.log(
-      `Payees:      ${plan.validRows.length} valid (${plan.gloamCount} Gloam tag${nameSuffix}${pqSuffix}, ${plan.linkCount} claim link)`
+      `Payees:      ${plan.validRows.length} valid (${plan.gloamCount} Gloam tag${nameSuffix}${shortSuffix}${pqSuffix}, ${plan.linkCount} claim link)`
     );
     console.log(`Run total:   ${plan.totalFormatted} ${plan.assetSymbol}`);
     console.log(`Total proof: ${plan.proofParts.length} Groth16 part(s) [${plan.proofParts.join(" + ")}] (max 32 payments/part)`);
@@ -430,6 +436,17 @@ async function cmdPlan(positional: string[], values: ParsedCliArgs["values"]): P
           ? `${r.recipient.slice(0, 18)}…${r.recipient.slice(-6)}`
           : "(not looked up: --offline)";
         console.log(`  Line ${r.line}: @${r.payName} -> ${target}`);
+      }
+    }
+
+    const shortRows = plan.validRows.filter((r) => r.shortTag);
+    if (shortRows.length > 0) {
+      console.log("\nShort Gloam addresses:");
+      for (const r of shortRows) {
+        const target = r.recipient
+          ? `${r.recipient.slice(0, 18)}…${r.recipient.slice(-6)}`
+          : "(not looked up: --offline)";
+        console.log(`  Line ${r.line}: ${r.shortTag} -> ${target}`);
       }
     }
 

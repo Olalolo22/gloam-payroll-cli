@@ -1,6 +1,7 @@
-import { cleanPaymentNote, isReceiveTag, isSolanaAddress } from "@gloamtrade/sdk";
+import { cleanPaymentNote, isReceiveTag, isShortReceiveTag, isSolanaAddress } from "@gloamtrade/sdk";
 import { parseUnits } from "viem";
 import { isBlockedGloamName, nameFromPayInput, type NameLookupAnswer } from "./names.js";
+import type { ShortAddressAnswer } from "./shortAddress.js";
 
 export const PAYROLL_MAX_ROWS = 200;
 const U64_MAX = (1n << 64n) - 1n;
@@ -10,11 +11,13 @@ export type PayeeKind = "gloam" | "link";
 export interface ParsedPayrollRow {
   line: number;
   name: string;
-  /** Gloam receive tag (`gloamr1.…` or post-quantum `gloamr2.…`), or empty string for a claim link or pending `@name`. */
+  /** Full Gloam receive tag (`gloamr1.…` or post-quantum `gloamr2.…`), or empty string for a claim link, or a `@name` or short address not looked up yet. */
   recipient: string;
   kind: PayeeKind;
   /** Normalized Gloam name without leading `@` (e.g. `"ada"` for `"@ada"`), when the CSV used a name. */
   payName?: string;
+  /** The short `gloamr3.…` address, when the CSV used one. `recipient` is the full address it leads to. */
+  shortTag?: string;
   amountInput: string;
   amountWei: bigint;
   note: string;
@@ -175,8 +178,8 @@ export function parseAmountUnits(raw: string, decimals: number): bigint | null {
 
 /**
  * Parse an EVM Gloam payroll CSV/TSV/semicolon file (`name,gloam_address,amount[,note]`).
- * Supports `gloamr1.` and post-quantum `gloamr2.` addresses, Gloam `@names` (resolved before
- * execution), and blank claim links.
+ * Supports `gloamr1.` and post-quantum `gloamr2.` addresses, short `gloamr3.` addresses and Gloam
+ * `@names` (both resolved before execution), and blank claim links.
  */
 export function parsePayrollCsv(
   text: string,
@@ -283,11 +286,15 @@ export function parsePayrollCsv(
     let kind: PayeeKind = "link";
     let recipient = "";
     let payName: string | undefined;
+    let shortTag: string | undefined;
 
     if (rawRecipient) {
       if (isReceiveTag(rawRecipient)) {
         kind = "gloam";
         recipient = rawRecipient;
+      } else if (isShortReceiveTag(rawRecipient)) {
+        kind = "gloam";
+        shortTag = rawRecipient;
       } else {
         const parsedName = nameFromPayInput(rawRecipient);
         if (parsedName) {
@@ -309,10 +316,10 @@ export function parsePayrollCsv(
         } else if (/^0x[0-9a-fA-F]{40}$/.test(rawRecipient)) {
           issues.push({
             line: lineNo,
-            message: `Public 0x wallet for "${name}" is refused on purpose: paying it would expose the amount on-chain. Use their Gloam address (gloamr1… or gloamr2…), @name, or leave blank for a claim link.`,
+            message: `Public 0x wallet for "${name}" is refused on purpose: paying it would expose the amount on-chain. Use their Gloam address (gloamr1…, gloamr2… or gloamr3…), @name, or leave blank for a claim link.`,
           });
           continue;
-        } else if (/^gloamr[12]\./.test(rawRecipient)) {
+        } else if (/^gloamr[123]\./.test(rawRecipient)) {
           issues.push({
             line: lineNo,
             message: `Gloam address for "${name}" is incomplete or mistyped. Copy it again from Receive.`,
@@ -321,7 +328,7 @@ export function parsePayrollCsv(
         } else {
           issues.push({
             line: lineNo,
-            message: `Not a Gloam address or @name for "${name}" (expected gloamr1… or gloamr2…, @name, or blank for a claim link).`,
+            message: `Not a Gloam address or @name for "${name}" (expected gloamr1…, gloamr2… or gloamr3…, @name, or blank for a claim link).`,
           });
           continue;
         }
@@ -344,6 +351,7 @@ export function parsePayrollCsv(
       recipient,
       kind,
       ...(payName ? { payName } : {}),
+      ...(shortTag ? { shortTag } : {}),
       amountInput,
       amountWei,
       note,
@@ -400,6 +408,39 @@ export function applyResolvedPayrollNames(
       continue;
     }
     valid.push({ ...row, recipient: answer.tag });
+    totalWei += row.amountWei;
+  }
+
+  return { rows: valid, issues, totalWei };
+}
+
+/**
+ * Apply looked-up short `gloamr3.` addresses onto parsed EVM payroll rows: `recipient` becomes the
+ * full address, so the run ledger holds exactly who is paid. A row whose short address did not
+ * resolve is moved to `issues`.
+ */
+export function applyResolvedShortAddresses(
+  rows: readonly ParsedPayrollRow[],
+  answers: ReadonlyMap<string, ShortAddressAnswer>
+): { rows: ParsedPayrollRow[]; issues: CsvRowIssue[]; totalWei: bigint } {
+  const valid: ParsedPayrollRow[] = [];
+  const issues: CsvRowIssue[] = [];
+  let totalWei = 0n;
+
+  for (const row of rows) {
+    if (row.shortTag) {
+      const answer = answers.get(row.shortTag);
+      if (!answer || "error" in answer) {
+        issues.push({
+          line: row.line,
+          message: `Short address for "${row.name}": ${answer?.error ?? "it was not looked up."}`,
+        });
+        continue;
+      }
+      valid.push({ ...row, recipient: answer.tag });
+    } else {
+      valid.push(row);
+    }
     totalWei += row.amountWei;
   }
 
