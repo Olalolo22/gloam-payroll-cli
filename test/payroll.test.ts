@@ -47,6 +47,7 @@ import {
   buildPaymentDelivery,
   buildPayoutExport,
   createInitialRunState,
+  executePayrollRun,
   planPayroll,
   planPayrollWithNames,
   preparePayrollTransfer,
@@ -397,6 +398,50 @@ test("networks point new runs at the post-quantum vaults and still recognise the
   const devnet = resolveNetwork("robinhood");
   assert.equal(devnet.proofSystem, "groth16");
   assert.equal(devnet.legacyPool, null);
+});
+
+test("a delisted asset is never funded with a new deposit, but a held note still pays in it", async () => {
+  const net = resolveNetwork("robinhood-mainnet");
+  const csvText = "name,gloam_address,amount\nTunde,,5";
+
+  const open = planPayroll({ csvText, networkKey: "robinhood-mainnet", assetInput: "USDG" });
+  assert.equal(open.depositsClosed, null);
+  assert.equal(resolveAsset(net).delisted, undefined, "the default asset takes deposits");
+
+  const closed = planPayroll({ csvText, networkKey: "robinhood-mainnet", assetInput: "PONS" });
+  assert.match(closed.depositsClosed ?? "", /no longer takes new deposits of PONS.*--funding-note/);
+  assert.equal(closed.fatalError, null, "a held note can still pay this list");
+
+  // Funding stops before the approval: the RPC below answers nothing, so any chain call would fail differently.
+  const dir = mkdtempSync(join(tmpdir(), "gloam-delisted-"));
+  try {
+    const stateFilePath = join(dir, "pons.run.json");
+    const state = createInitialRunState({
+      id: "delisted",
+      net,
+      asset: resolveAsset(net, "PONS"),
+      rows: closed.validRows,
+      relay: true,
+      activeNote: null,
+    });
+    await assert.rejects(
+      executePayrollRun({
+        state,
+        stateFilePath,
+        privateKey: `0x${"01".repeat(32)}`,
+        rpcUrl: "http://127.0.0.1:9",
+        circuitsCacheDir: dir,
+        log: () => {},
+      }),
+      /no longer takes new deposits of PONS/
+    );
+    const saved = loadRunState(stateFilePath);
+    assert.equal(saved.status, "paused");
+    assert.equal(saved.activeNote, null);
+    assert.equal(saved.fundingTxHash, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("CSV payout export neutralizes spreadsheet formula injection", () => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -11,6 +11,7 @@ import { createInitialSolanaRunState, planSolanaPayroll, resolveSolanaAsset } fr
 import { saveRunState } from "../src/state.js";
 
 const DIST_CLI = resolve("dist/cli.js");
+const sampleCsv = resolve("sample-payroll.csv");
 
 function runDistCli(args: string[]): { stdout: string; stderr: string; exitCode: number } {
   try {
@@ -75,6 +76,18 @@ test("compiled dist/cli.js handles --version, networks, plan, status (secret-fre
 
   const dir = mkdtempSync(join(tmpdir(), "gloam-cli-test-"));
   try {
+    // A delisted token fails "plan" and "run" unless a held note pays for it, and "run" writes no ledger.
+    const ponsArgs = [sampleCsv, "--network", "robinhood-mainnet", "--asset", "PONS"];
+    const planPons = runDistCli(["plan", ...ponsArgs, "--json"]);
+    assert.equal(planPons.exitCode, 1);
+    assert.match((JSON.parse(planPons.stdout) as { depositsClosed: string }).depositsClosed, /PONS/);
+    assert.equal(runDistCli(["plan", ...ponsArgs, "--funding-note", "gloam1.held"]).exitCode, 0);
+    const ponsLedger = join(dir, "pons.run.json");
+    const runPons = runDistCli(["run", ...ponsArgs, "--state", ponsLedger]);
+    assert.equal(runPons.exitCode, 1);
+    assert.match(runPons.stderr, /no longer takes new deposits of PONS/);
+    assert.equal(existsSync(ponsLedger), false);
+
     // Solana plan via CLI (USDC and ZEC).
     const solCsvPath = join(dir, "solana.csv");
     writeFileSync(

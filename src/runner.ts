@@ -11,6 +11,7 @@ import {
   buildTransferWitness,
   ceremonyForChainId,
   createTreeSync,
+  delistedAssetMessage,
   encodeNotePackage,
   encodeShortClaim,
   fieldToBytes32,
@@ -149,7 +150,7 @@ export function resolveNetwork(keyInput?: string): LiveNetwork {
 
 export function resolveAsset(net: GloamNetwork, assetInput?: string): GloamAsset {
   if (!assetInput?.trim()) {
-    const first = net.assets[0];
+    const first = net.assets.find((a) => !a.delisted) ?? net.assets[0];
     if (!first) throw new Error(`Network ${net.key} has no listed assets.`);
     return first;
   }
@@ -163,6 +164,15 @@ export function resolveAsset(net: GloamNetwork, assetInput?: string): GloamAsset
     );
   }
   return match;
+}
+
+/**
+ * Why a run can't be funded with a fresh deposit of `asset`, or null when it can. Gloam stops taking
+ * new deposits of a delisted token, but a private note already held in one still pays.
+ */
+export function depositsClosedMessage(net: GloamNetwork, asset: GloamAsset): string | null {
+  if (!asset.delisted) return null;
+  return `${delistedAssetMessage(asset.symbol, networkName(net.chainId))} To pay a run in it, pass --funding-note with a private note you already hold.`;
 }
 
 /** Encode a `gloam2t.` sealed ticket as UTF-8 hex bytes for `GloamPayMemo.postMemo` / `relayMemo`. */
@@ -440,6 +450,8 @@ export interface PayrollPlanSummary {
   proofParts: number[];
   perDepositLimitWei: bigint | null;
   exceedsSingleDepositLimit: boolean;
+  /** Why this asset takes no new deposits (delisted), or null. Such a run needs `--funding-note`. */
+  depositsClosed: string | null;
 }
 
 function summarizeEvmPlan(
@@ -492,6 +504,7 @@ function summarizeEvmPlan(
     perDepositLimitWei,
     exceedsSingleDepositLimit:
       perDepositLimitWei !== null && totalWei > perDepositLimitWei,
+    depositsClosed: depositsClosedMessage(net, asset),
   };
 }
 
@@ -916,6 +929,13 @@ export async function executePayrollRun(opts: ExecutePayrollOptions): Promise<Pa
       state.status = "paused";
       saveRunState(stateFilePath, state);
       throw new Error("Funding a new payroll run requires GLOAM_PAY_KEY (or pass --funding-note).");
+    }
+    // Checked before the approval below, which costs gas and would be left open on the vault.
+    const depositsClosed = depositsClosedMessage(net, asset);
+    if (depositsClosed) {
+      state.status = "paused";
+      saveRunState(stateFilePath, state);
+      throw new Error(depositsClosed);
     }
     const perDeposit = asset.depositLimit?.perDeposit;
     if (perDeposit && !isNoLimit(perDeposit) && remainingWei > perDeposit) {
