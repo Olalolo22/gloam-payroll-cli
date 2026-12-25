@@ -162,7 +162,7 @@ function printHelp(): void {
   console.log(`gloam-payroll v${CLI_VERSION} — Headless private CSV payroll & gloamroll1 proof CLI on @gloamtrade/sdk
 
 Commands:
-  plan <csv> [options]          Validate CSV (gloamr1./gloamr2., @name, claim link, or Solana), check limits, and print plan
+  plan <csv> [options]          Validate CSV (Gloam address, @name, claim link, or Solana), check limits, and print plan
   run <csv> [options]           Execute private payroll on EVM or Solana and write crash-safe ledger + payout CSV
   resume <run.json> [options]   Reconcile in-flight rows against the chain and finish remaining payments
   status <run.json> [--json]    Inspect run progress safely (prints no private keys or note secrets)
@@ -180,7 +180,7 @@ Options:
   --direct                      EVM: sign transfers with GLOAM_PAY_KEY instead of the Gloam relay
   --funding-note <gloam1...>    EVM: spend an existing private note package instead of shielding a new deposit
   --no-add                      Solana: spend existing private balance only; refuse to top up from main wallet
-  --offline                     Skip on-chain @name lookup during "plan"
+  --offline                     Skip on-chain @name and short-address lookups during "plan"
   --allow-partial               Allow "prove" on an incomplete EVM run (proves only paid rows)
   --state <file>                Path for crash-safe run ledger (default: runs/<id>.run.json)
   -o, --out <file>              Path for payout CSV export (or proof output for "prove")
@@ -215,6 +215,8 @@ async function cmdNetworks(values: ParsedCliArgs["values"]): Promise<void> {
     testnet: net.testnet,
     ceremony: net.ceremony,
     pool: net.pool,
+    proofSystem: net.proofSystem,
+    ...(net.legacyPool ? { oldPool: net.legacyPool.pool } : {}),
     hasMemoBoard: payMemoBoardFor(net.chainId) !== null,
     assets: net.assets.map((a) => ({
       symbol: a.symbol,
@@ -224,6 +226,7 @@ async function cmdNetworks(values: ParsedCliArgs["values"]): Promise<void> {
         a.depositLimit && !isNoLimit(a.depositLimit.perDeposit)
           ? formatUnits(a.depositLimit.perDeposit, a.decimals)
           : "none",
+      ...(a.delisted ? { delisted: true } : {}),
     })),
     ...(net.key === "bnb-mainnet"
       ? { note: "Requires an archive RPC (--rpc / GLOAM_RPC) because public BNB RPCs prune old logs." }
@@ -251,8 +254,12 @@ async function cmdNetworks(values: ParsedCliArgs["values"]): Promise<void> {
 
   console.log("EVM Mainnets (ShieldPool + gloamroll1 total proofs):");
   for (const n of evm.filter((x) => !x.testnet)) {
-    const assets = n.assets.map((a) => a.symbol).join(", ");
-    console.log(`  ${n.key.padEnd(20)} chain ${String(n.chainId).padEnd(6)} · ${assets}${n.hasMemoBoard ? "" : " (no memo board)"}`);
+    const assets = n.assets.filter((a) => !a.delisted).map((a) => a.symbol).join(", ");
+    const delisted = n.assets.filter((a) => a.delisted).map((a) => a.symbol).join(", ");
+    console.log(
+      `  ${n.key.padEnd(20)} chain ${String(n.chainId).padEnd(6)} · ${assets}${n.proofSystem === "pq" ? " · post-quantum vault" : ""}${n.hasMemoBoard ? "" : " (no memo board)"}`
+    );
+    if (delisted) console.log(`    No new deposits (--funding-note only): ${delisted}`);
     if (n.note) console.log(`    Note: ${n.note}`);
   }
 
@@ -368,6 +375,8 @@ async function cmdPlan(positional: string[], values: ParsedCliArgs["values"]): P
           chainId: plan.chainId,
           ceremony: plan.ceremony,
           pool: plan.pool,
+          proofSystem: plan.proofSystem,
+          oldPool: plan.legacyPool,
           assetSymbol: plan.assetSymbol,
           assetAddress: plan.assetAddress,
           assetDecimals: plan.assetDecimals,
@@ -376,16 +385,22 @@ async function cmdPlan(positional: string[], values: ParsedCliArgs["values"]): P
           gloamCount: plan.gloamCount,
           postQuantumCount: plan.postQuantumCount,
           nameCount: plan.nameCount,
+          shortCount: plan.shortCount,
           linkCount: plan.linkCount,
           unresolvedNameCount: plan.unresolvedNameCount,
+          unresolvedShortCount: plan.unresolvedShortCount,
           totalWei: plan.totalWei.toString(),
           totalFormatted: plan.totalFormatted,
           proofParts: plan.proofParts,
           perDepositLimitWei: plan.perDepositLimitWei?.toString() ?? null,
           exceedsSingleDepositLimit: plan.exceedsSingleDepositLimit,
+          depositsClosed: plan.depositsClosed,
           resolvedNames: plan.validRows
             .filter((r) => r.payName && r.recipient)
             .map((r) => ({ line: r.line, payName: `@${r.payName}`, recipient: r.recipient })),
+          resolvedShortAddresses: plan.validRows
+            .filter((r) => r.shortTag && r.recipient)
+            .map((r) => ({ line: r.line, shortAddress: r.shortTag, recipient: r.recipient })),
           issues: plan.issues,
           fatalError: plan.fatalError,
         },
@@ -395,20 +410,25 @@ async function cmdPlan(positional: string[], values: ParsedCliArgs["values"]): P
     );
   } else {
     console.log(`Network:     ${plan.networkLabel} (${plan.networkKey}, chain ${plan.chainId}, ${plan.ceremony} keys)`);
-    console.log(`Vault pool:  ${plan.pool}`);
+    console.log(
+      `Vault pool:  ${plan.pool}${plan.proofSystem === "pq" ? " (post-quantum)" : ""}`
+    );
     console.log(`Asset:       ${plan.assetSymbol} (${plan.assetAddress}, ${plan.assetDecimals} decimals)`);
     console.log(
       `Memo board:  ${plan.hasMemoBoard ? "live (Gloam-address payees auto-notified)" : "none (share sealed gloam2t tickets manually)"}`
     );
     const nameSuffix = plan.nameCount > 0 ? `, incl. ${plan.nameCount} @name` : "";
+    const shortSuffix = plan.shortCount > 0 ? `, ${plan.shortCount} short address` : "";
     const pqSuffix = plan.postQuantumCount > 0 ? `, ${plan.postQuantumCount} post-quantum` : "";
     console.log(
-      `Payees:      ${plan.validRows.length} valid (${plan.gloamCount} Gloam tag${nameSuffix}${pqSuffix}, ${plan.linkCount} claim link)`
+      `Payees:      ${plan.validRows.length} valid (${plan.gloamCount} Gloam tag${nameSuffix}${shortSuffix}${pqSuffix}, ${plan.linkCount} claim link)`
     );
     console.log(`Run total:   ${plan.totalFormatted} ${plan.assetSymbol}`);
     console.log(`Total proof: ${plan.proofParts.length} Groth16 part(s) [${plan.proofParts.join(" + ")}] (max 32 payments/part)`);
 
-    if (plan.perDepositLimitWei !== null) {
+    if (plan.depositsClosed) {
+      console.log(`Deposits:    closed. ${plan.depositsClosed}`);
+    } else if (plan.perDepositLimitWei !== null) {
       console.log(
         `Deposit cap: ${formatUnits(plan.perDepositLimitWei, plan.assetDecimals)} ${plan.assetSymbol} per single shield${plan.exceedsSingleDepositLimit ? " (EXCEEDED — split deposits or supply --funding-note)" : " (ok)"}`
       );
@@ -425,6 +445,17 @@ async function cmdPlan(positional: string[], values: ParsedCliArgs["values"]): P
       }
     }
 
+    const shortRows = plan.validRows.filter((r) => r.shortTag);
+    if (shortRows.length > 0) {
+      console.log("\nShort Gloam addresses:");
+      for (const r of shortRows) {
+        const target = r.recipient
+          ? `${r.recipient.slice(0, 18)}…${r.recipient.slice(-6)}`
+          : "(not looked up: --offline)";
+        console.log(`  Line ${r.line}: ${r.shortTag} -> ${target}`);
+      }
+    }
+
     if (plan.issues.length > 0) {
       console.log("\nRow issues:");
       for (const issue of plan.issues) {
@@ -436,7 +467,9 @@ async function cmdPlan(positional: string[], values: ParsedCliArgs["values"]): P
     }
   }
 
-  if (plan.fatalError || plan.issues.length > 0) {
+  // A delisted asset only pays from a note already held, so without one "run" would be refused.
+  const cannotFund = Boolean(plan.depositsClosed) && !values["funding-note"];
+  if (plan.fatalError || plan.issues.length > 0 || cannotFund) {
     process.exitCode = 1;
   }
 }
@@ -530,9 +563,15 @@ async function cmdRun(positional: string[], values: ParsedCliArgs["values"]): Pr
 
   let activeNote: StoredNote | null = null;
   const fundingNoteCode = values["funding-note"];
+  if (plan.depositsClosed && !fundingNoteCode) throw new Error(plan.depositsClosed);
   if (fundingNoteCode) {
     const pack = decodeNotePackage(fundingNoteCode);
     const exp = await notePackageToExport(pack);
+    if (net.legacyPool && exp.pool.toLowerCase() === net.legacyPool.pool.toLowerCase()) {
+      throw new Error(
+        `That funding note is in ${net.label}'s old vault (${exp.pool}). New payroll runs pay from the post-quantum vault (${net.pool}): move the note across in the Gloam app (or cash it out and fund the run again), then pass the new note.`
+      );
+    }
     if (exp.pool.toLowerCase() !== net.pool.toLowerCase()) {
       throw new Error(`Funding note pool (${exp.pool}) does not match ${net.key} vault (${net.pool}).`);
     }
