@@ -25,4 +25,4 @@ Thank you for looking. Please report security issues privately — do **not** op
 - **What to expect:** aim to reply within 3 days, keep you updated while a fix is prepared, and credit you once it ships if you'd like.
 - **Rewards:** this is a community-maintained open-source tool with no paid bug bounty at this time.
 
-For vulnerabilities in the Gloam contracts, circuits, relay, or `@gloamtrade/sdk` itself, see [gloamtrade/gloam `SECURITY.md`](https://github.com/gloamtrade/gloam/blob/main/SECURITY.md).
+For vulnerabilities in the Gloam contracts, circuits, relay, or `@gloamtrade/sdk` itself, see [gloamlabs/gloam `SECURITY.md`](https://github.com/gloamlabs/gloam/blob/main/SECURITY.md).
