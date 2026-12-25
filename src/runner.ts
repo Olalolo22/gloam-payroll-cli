@@ -1308,8 +1308,8 @@ function proverLabel(proofSystem: ProofSystem, chainId: number): string {
 
 /**
  * A private send from the payer's own wallet (`--direct`). A post-quantum transfer proof (~152 KB)
- * is larger than one transaction takes (128 KiB on most nodes, 95,000 bytes on Robinhood Chain and
- * Elysium), so its start is written first through GloamProofStage, then the send goes as
+ * is larger than one transaction takes (128 KiB on most nodes, 95,000 bytes on Robinhood Chain,
+ * 85,000 on Elysium), so its start is written first through GloamProofStage, then the send goes as
  * `forward()`. The writes move nothing; a retry writes only the parts not on chain yet.
  */
 async function sendDirectTransfer(

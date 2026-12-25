@@ -131,7 +131,10 @@ export async function loadPayrollVkey(
 
 let pqBackend: { key: string; backend: Promise<PqWasmBackend> } | null = null;
 
-/** pq-core's prover module (pinned `pq/pq_prover.wasm`), downloaded and checked once, then kept for the process. */
+/**
+ * pq-core's prover module (the file `PQ_ARTIFACTS.prover` names and pins; its name changes with each build),
+ * downloaded and checked once, then kept for the process.
+ */
 function loadPqBackend(cacheDir: string, baseUrl: string): Promise<PqWasmBackend> {
   const key = `${cacheDir}|${baseUrl}`;
   if (!pqBackend || pqBackend.key !== key) {

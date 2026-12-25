@@ -1,7 +1,7 @@
+# pnpm holds back packages less than a day old. Listed here: exact versions checked by hand.
+# 0.18.0 (24 Dec 2026): its npm source matches packages/sdk/src in Gloam's repo.
 minimumReleaseAgeExclude:
-  - '@gloamtrade/sdk@0.12.0'
-  - '@noble/post-quantum@0.7.1'
-  - '@heliuslabs/spr@0.9.0-alpha'
+  - '@gloamtrade/sdk@0.18.0'
 allowBuilds:
   esbuild: true
   blake-hash: true
